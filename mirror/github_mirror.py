@@ -14,7 +14,9 @@ mirroring one project (it became GitLab-primary), add the topic
 repositories that lose their topic or disappear from GitHub are only counted.
 
 Environment:
-  GITHUB_OWNER, GITHUB_TOKEN      owner login and a read-only token
+  GITHUB_OWNER, GITHUB_TOKEN      owner login and a read-only token. Without a
+                                  token only PUBLIC repositories are mirrored
+                                  (anonymous API, 60 calls per hour)
   GITLAB_URL, GITLAB_MIRROR_TOKEN GitLab base URL and the mirror-bot token
   MIRROR_GROUP_OWNERS             comma-separated GitLab usernames added as
                                   Owner to the groups the mirror creates
@@ -130,13 +132,19 @@ class GitHub:
         self.token_expiry = None
 
     def _headers(self):
-        return {"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "cn-gitlab-mirror"}
+        h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+             "User-Agent": "cn-gitlab-mirror"}
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        return h
 
     def list_repos(self):
         repos, page = [], 1
         while True:
-            url = f"{self.api}/user/repos?affiliation=owner&per_page=100&page={page}"
+            if self.token:   # everything the owner has, private included
+                url = f"{self.api}/user/repos?affiliation=owner&per_page=100&page={page}"
+            else:            # anonymous: public repositories only
+                url = f"{self.api}/users/{self.owner}/repos?type=owner&per_page=100&page={page}"
             _, data, headers = http("GET", url, self._headers())
             self.rate_remaining = headers.get("x-ratelimit-remaining") or self.rate_remaining
             self.token_expiry = parse_time(headers.get("github-authentication-token-expiration")) or self.token_expiry
@@ -150,6 +158,8 @@ class GitHub:
         return repo["clone_url"]
 
     def git_config(self):
+        if not self.token:
+            return []
         cred = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
         return [("http.https://github.com/.extraheader", f"Authorization: Basic {cred}")]
 
@@ -497,6 +507,10 @@ def write_metrics(directory, status, stats=None, started=None, gh=None, gitlab_e
         lines += ["# HELP github_mirror_github_rate_limit_remaining GitHub API calls left in the current window.",
                   "# TYPE github_mirror_github_rate_limit_remaining gauge",
                   f"github_mirror_github_rate_limit_remaining {gh.rate_remaining}"]
+    if gh is not None and hasattr(gh, "token"):
+        lines += ["# HELP github_mirror_github_authenticated 1 with a GitHub token (private repositories included), 0 when anonymous (public only).",
+                  "# TYPE github_mirror_github_authenticated gauge",
+                  f"github_mirror_github_authenticated {1 if gh.token else 0}"]
     expiries = {"github": getattr(gh, "token_expiry", None), "gitlab": gitlab_expiry}
     if any(expiries.values()):
         lines += ["# HELP github_mirror_token_expiry_timestamp_seconds Unix time at which a mirror token expires.",
@@ -519,14 +533,16 @@ def main(argv=None):
     data_dir = env("MIRROR_DATA_DIR", "/data")
     success_file = Path(data_dir) / "last_success"
     last_success = int(success_file.read_text().strip()) if success_file.exists() else None
-    missing = [k for k in ("GITHUB_OWNER", "GITHUB_TOKEN", "GITLAB_URL", "GITLAB_MIRROR_TOKEN") if not env(k)]
+    missing = [k for k in ("GITHUB_OWNER", "GITLAB_URL", "GITLAB_MIRROR_TOKEN") if not env(k)]
     if missing:
         log(f"not configured: {', '.join(missing)} missing (see README: bootstrap and tokens)")
         write_metrics(textfile, 2, last_success=last_success)
         return 2
 
     started = time.time()
-    gh = GitHub(env("GITHUB_OWNER"), env("GITHUB_TOKEN"))
+    gh = GitHub(env("GITHUB_OWNER"), env("GITHUB_TOKEN") or "")
+    if not gh.token:
+        log("no GITHUB_TOKEN: mirroring PUBLIC repositories only")
     gl = GitLab(env("GITLAB_URL"), env("GITLAB_MIRROR_TOKEN"))
     try:
         me = gl.whoami()

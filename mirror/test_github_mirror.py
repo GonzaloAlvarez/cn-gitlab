@@ -421,6 +421,33 @@ class MirrorTest(unittest.TestCase):
         self.assert_mirrored(a, "cloudnet/one")
         self.assertIsNone(self.gl.get_project("cloudnet/two"))
 
+    def test_github_client_with_and_without_a_token(self):
+        calls = []
+
+        def fake_http(method, url, headers, data=None, timeout=60):
+            calls.append((url, dict(headers)))
+            page = int(url.rsplit("page=", 1)[1])
+            data = [{"id": 1, "name": "a", "owner": {"login": "Owner"}},
+                    {"id": 2, "name": "b", "owner": {"login": "someone-else"}}] if page == 1 else []
+            return 200, data, {"x-ratelimit-remaining": "57"}
+
+        real, gm.http = gm.http, fake_http
+        try:
+            anon = gm.GitHub("Owner", "")
+            self.assertEqual([r["name"] for r in anon.list_repos()], ["a"])
+            self.assertIn("/users/Owner/repos?type=owner", calls[0][0])
+            self.assertNotIn("Authorization", calls[0][1])
+            self.assertEqual(anon.git_config(), [])
+            self.assertEqual(anon.rate_remaining, "57")
+            calls.clear()
+            auth = gm.GitHub("Owner", "tok")
+            auth.list_repos()
+            self.assertIn("/user/repos?affiliation=owner", calls[0][0])
+            self.assertEqual(calls[0][1]["Authorization"], "Bearer tok")
+            self.assertEqual(auth.git_config()[0][0], "http.https://github.com/.extraheader")
+        finally:
+            gm.http = real
+
     def test_metrics_file(self):
         self.add_repo("cn-home", ["dev-cloudnet"])
         stats = self.run_mirror()

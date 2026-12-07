@@ -69,7 +69,7 @@ Prerequisites: [cn-vulcan](../cn-vulcan/) is up (disks, Docker on the SSD, firew
 4. **Retained keys.** Right after the first boot, store `gitlab-secrets.json` and the SSH host keys in Kauket (see [Retained keys](#retained-keys)).
 5. **Tokens, runners, mirror bot.** On the Mac: `./scripts/bootstrap.sh`, then the two commands it prints (`kauket add …`, and on vulcan `kauket get … && ./setup.sh`). This starts the CI daemon and the runners.
 6. **Tailnet.** Mint a `tag:svc` preauth key on the VPS (command in `.env.example`), add it as `GITLAB_AUTHKEY`, refresh `.env`, `./setup.sh`. The VPS side (TCP entrypoint 2222, ACL rule) is in `cn-root-docker`.
-7. **Mirror.** Create the GitHub token described in `.env.example`, add it as `GITHUB_MIRROR_TOKEN`, refresh `.env`, then pilot with two repositories before letting the loop run:
+7. **Mirror.** Without a GitHub token the mirror syncs public repositories only (anonymous API). For the private ones, create the token described in `.env.example`, add it as `GITHUB_MIRROR_TOKEN` and refresh `.env`. Pilot with two repositories before letting the loop run:
    ```sh
    docker compose -p cn-gitlab run --rm github-mirror python3 /app/github_mirror.py --dry-run
    docker compose -p cn-gitlab run --rm github-mirror python3 /app/github_mirror.py --only thoth,gear
@@ -129,6 +129,7 @@ Every 10 minutes `github-mirror` lists the owner's repositories, keeps those wit
 - **New repository:** give it a `dev-*` topic on GitHub; it appears within one interval. **Renamed:** the project is renamed. **Topic changed:** the project is transferred to the other group (this fails once it holds container images; the mirror then keeps syncing it where it is and logs a warning).
 - **Never deleted:** a repository that loses its topic or disappears from GitHub is only counted (`github_mirror_repos{state="orphaned"}`).
 - LFS objects are not mirrored; repositories using LFS are counted (`state="lfs"`).
+- `github_mirror_github_authenticated` is 0 while the mirror runs without a GitHub token (public repositories only).
 
 ```sh
 docker logs --tail 50 cn-gitlab-github-mirror-1
