@@ -81,7 +81,9 @@ services:
       - ./omnibus:/omnibus:ro
       # GitLab adds everything in trusted-certs to its CA store at reconfigure:
       # the step-ca root, for the Authentik issuer's LAN copy (neptune).
-      - ./certs/root_ca.crt:/etc/gitlab/trusted-certs/cn-pki-root.crt:ro
+      # NOT read-only: reconfigure chmods every file in that directory and
+      # fails with EROFS on a read-only mount (the container then restart-loops).
+      - ./certs/root_ca.crt:/etc/gitlab/trusted-certs/cn-pki-root.crt
     networks:
       default:
         ipv4_address: 172.30.10.20
