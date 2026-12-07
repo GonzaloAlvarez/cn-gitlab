@@ -6,7 +6,7 @@
 # waits for the pipeline:
 #   plain         untagged job on vulcan-default: clone, name resolution, root CA
 #   with-service  a job with a Postgres service container
-#   image         tagged docker-build: docker build, push to the registry, pull back
+#   build-image   tagged docker-build: docker build, push to the registry, pull back
 #   pages         a Pages deployment (access control applies: the project is private)
 # Then checks the image in the registry and the Pages URL, and deletes the
 # project (unless --keep). Use it after the first install and after upgrades
@@ -89,7 +89,7 @@ with-service:
     - for i in $(seq 1 30); do pg_isready -h postgres -q && break; sleep 2; done
     - PGPASSWORD=selftest psql -h postgres -U postgres -tAc 'select 1'
 
-image:
+build-image:
   stage: build
   tags: [docker-build]
   script:
@@ -115,6 +115,12 @@ log "pushing to $G/$PATHNS.git"
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$G/.extraheader" GIT_CONFIG_VALUE_0="Authorization: Basic $cred" \
   git push -q "$G/$PATHNS.git" main
 cd - >/dev/null
+
+# A configuration error fails the pipeline at creation with no jobs and no
+# trace; ask the linter so the reason is printed here.
+api GET "/projects/$PID/ci/lint?ref=main" > "$T/lint.json"
+py 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("valid") else "CI config invalid: " + "; ".join(d.get("errors") or ["unknown error"]))' "$T/lint.json" \
+  || { KEEP=0; die "the self-test's own .gitlab-ci.yml was rejected by this GitLab version (see above)"; }
 
 log "waiting for the pipeline (up to 20 minutes; the first run pulls images)"
 status=""; pipeline=""
