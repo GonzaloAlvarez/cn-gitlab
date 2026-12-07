@@ -68,15 +68,15 @@ docker cp "$secrets" "$T:/etc/gitlab/gitlab-secrets.json"
 docker exec "$T" chmod 0600 /etc/gitlab/gitlab-secrets.json
 docker cp "$app_tar" "$T:/var/opt/gitlab/backups/"
 docker exec "$T" chown git:git "/var/opt/gitlab/backups/$(basename "$app_tar")"
-docker exec "$T" gitlab-ctl reconfigure >/dev/null
-docker exec "$T" gitlab-ctl stop puma >/dev/null
-docker exec "$T" gitlab-ctl stop sidekiq >/dev/null
+docker exec "$T" gitlab-ctl reconfigure >/dev/null 2>&1
+docker exec "$T" gitlab-ctl stop puma >/dev/null 2>&1
+docker exec "$T" gitlab-ctl stop sidekiq >/dev/null 2>&1
 
 log "gitlab-backup restore BACKUP=$stamp"
 docker exec "$T" gitlab-backup restore "BACKUP=$stamp" force=yes >"$WORK/restore.log" 2>&1 \
   || { tail -30 "$WORK/restore.log"; die "gitlab-backup restore failed"; }
-docker exec "$T" gitlab-ctl reconfigure >/dev/null
-docker exec "$T" gitlab-ctl restart >/dev/null
+docker exec "$T" gitlab-ctl reconfigure >/dev/null 2>&1
+docker exec "$T" gitlab-ctl restart >/dev/null 2>&1
 wait_ready || die "the restored instance did not become ready"
 
 log "checking the restored instance"
