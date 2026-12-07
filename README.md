@@ -75,7 +75,7 @@ Prerequisites: [cn-vulcan](../cn-vulcan/) is up (disks, Docker on the SSD, firew
    docker compose -p cn-gitlab run --rm github-mirror python3 /app/github_mirror.py --only thoth,gear
    docker compose -p cn-gitlab up -d github-mirror
    ```
-8. **Your account.** Sign in through Authentik once, then `./scripts/make-admin.sh gonzalo`.
+8. **Your account.** Sign in through Authentik once. GitLab creates the account with your **Authentik** username (the operator's is `akadmin`, not the host account `gonzalo`). That name must be in `MIRROR_GROUP_OWNERS`: the mirror groups are private, and within one mirror run (10 minutes) the listed accounts become their Owner; until then the account sees no projects at all. Then `./scripts/make-admin.sh akadmin`.
 9. **Boot units and cron.** `amun docker`, then `~/dev/amun-docker/verify --host vulcan.lan` from the Mac.
 10. **Backup proof.** `sudo ./scripts/backup.sh`, `docker exec cn-gitlab-backup-1 /usr/bin/backup`, check the object in S3 (`gitlab/`) and the file on the NAS (`/gitlab/`), then `sudo ./scripts/restore-test.sh`.
 
@@ -199,7 +199,7 @@ Unpin conditions: none for `gitlab`, `gitlab-runner` and `ci-docker` (explicit t
 
 ## Monitoring
 
-- **VPS plane** (`grafana.lab.gn.al`): federation from GitLab's bundled Prometheus (`gitlab.ts.gn.al:9090/federate`), the textfile metrics (`gitlab.ts.gn.al:9100`), the tailnet probe, logs in VPS Loki (`{stack="cn-gitlab"}`). Alert group `cn-gitlab`: GitLabDown, RunnerOffline, MirrorStale, MirrorFailures, BackupStale, GitLabPatchAvailable, MirrorTokenExpiring.
+- **VPS plane** (`grafana.lab.gn.al`): federation from GitLab's bundled Prometheus (`gitlab.ts.gn.al:9090/federate`), the textfile metrics (`gitlab.ts.gn.al:9100`), the tailnet probe, logs in VPS Loki (`{stack="cn-gitlab"}`). Alert group `cn-gitlab`: GitLabDown, RunnerOffline, MirrorStale, MirrorFailures, MirrorOwnerMissing, BackupStale, GitLabPatchAvailable, MirrorTokenExpiring.
 - **Dashboard**: "GitLab (cn-gitlab)" on `grafana.lab.gn.al` (`/d/gitlab`): health, traffic, Puma and Sidekiq, memory and CPU per component, PostgreSQL and Redis, CI runners, the GitHub mirror, backups and updates, certificates, logs. It is generated: edit `grafana/build-dashboards.py`, run it (it writes into `../cn-root-docker/tailnet/grafana/provisioning/dashboards/gitlab.json`), commit both repos, `git pull` on the VPS; Grafana rescans the directory every 30 s. A panel that needs a GitLab metric the VPS does not have yet also needs that metric in the `gitlab` job's `match[]` in `cn-root-docker/tailnet/prometheus/prometheus.yml`, followed by a recreate of the VPS `prometheus`.
 - **LAN plane** (`grafana.kaiser.lan`): host metrics and SMART (cn-vulcan, dashboard "vulcan.lan overview"), LAN probes of the three names with their step-ca certificates.
 - During an upgrade the probes fail for a few minutes and the LAN probe alert can fire; that is expected.
@@ -215,5 +215,6 @@ Unpin conditions: none for `gitlab`, `gitlab-runner` and `ci-docker` (explicit t
 - **A job cannot clone or pull.** From a job: `getent hosts gitlab.lab.gn.al` must print `10.0.0.231`. If it prints the VPS address, the CI daemon lost its `--dns` flags or `extra_hosts`. A certificate error means the script uses a tool that does not know the step-ca root.
 - **`ci-docker` does not start.** `/srv/ci` is not mounted (`findmnt /srv/ci`). That is the gate working: fix the mount, do not create the directory.
 - **Tailnet side down, LAN fine.** `docker compose -p cn-gitlab ps ts-gitlab tailnet-proxy`; recreate the sidecar (not restart) and let the watchdog bring the helpers back. GitLab itself is unaffected.
+- **Signed in, but no projects.** The account is not a member of the (private) mirror groups. `docker logs cn-gitlab-github-mirror-1 | grep -i owner` shows whether the name in `MIRROR_GROUP_OWNERS` exists in GitLab; the username is on your GitLab profile page, and `./scripts/make-admin.sh` without an argument lists the accounts. Correct the value in `vulcan.cn_gitlab_env`, `kauket get vulcan.cn_gitlab_env`, `./setup.sh`: the next run adds the account to every group.
 - **Mirror reports failures.** `docker logs cn-gitlab-github-mirror-1 | grep FAILED`. A repository's error is kept in `data/mirror/state.json` and retried every run. `HTTP 401` means an expired token.
 - **GitLab was killed during a migration** (power loss): start it again and let it finish; if it does not come back, restore the last backup with the same version.

@@ -267,6 +267,7 @@ class Mirror:
             self.state.update(json.loads(self.state_file.read_text()))
         self.stats = dict(tracked=0, synced=0, unchanged=0, failed=0, skipped_primary=0, orphaned=0,
                           multi_topic=0, lfs=0, created=0, transferred=0, renamed=0)
+        self.owners_missing = []
 
     # git ---------------------------------------------------------------------
     def git(self, *args, cwd=None, check=True):
@@ -310,16 +311,40 @@ class Mirror:
             log(f"  created group {group['full_path']}/")
         if group is None:
             raise RuntimeError(f"group for topic {topic} recorded as {known['path']} but missing in GitLab")
-        # Owners are added when they exist: the operator's account only appears
-        # after its first sign-in, so this is retried until it has worked once.
-        owners = list((known or {}).get("owners", []))
-        for owner in self.group_owners:
-            if owner not in owners and not self.dry_run:
-                if self.gl.add_group_owner(group["id"], owner):
-                    owners.append(owner)
-                    log(f"  {owner} is now an owner of {group['full_path']}/")
-        self.state["groups"][topic] = {"id": group["id"], "path": group["full_path"], "owners": owners}
+        # Owners are added by ensure_group_owners(), once per run for all groups.
+        self.state["groups"][topic] = {"id": group["id"], "path": group["full_path"],
+                                       "owners": list((known or {}).get("owners", []))}
         return group
+
+    def ensure_group_owners(self):
+        """Make the configured accounts Owner of every mirror group.
+
+        Runs on every pass and for every group, not only when one of a group's
+        repositories changes: the groups are private, so an account that is
+        not a member sees none of the mirrored projects, and the operator's
+        account only exists after its first sign-in. A name that GitLab does
+        not know is reported on every run (and in the metrics) instead of
+        being skipped silently: it is usually a wrong name, since a GitLab
+        account created by an OIDC sign-in is named after the Authentik
+        username, not after a host account.
+        """
+        self.owners_missing = []
+        if self.dry_run:
+            return
+        for g in self.state["groups"].values():
+            owners = g.setdefault("owners", [])
+            for owner in self.group_owners:
+                if owner in owners or owner in self.owners_missing:
+                    continue
+                if self.gl.add_group_owner(g["id"], owner):
+                    owners.append(owner)
+                    log(f"  {owner} is now an owner of {g['path']}/")
+                else:
+                    self.owners_missing.append(owner)
+        for owner in self.owners_missing:
+            log(f"WARNING: MIRROR_GROUP_OWNERS names '{owner}' but GitLab has no such user: nobody but the mirror bot "
+                f"can see the mirrored projects until an existing account is named (the GitLab username; for an "
+                f"Authentik sign-in that is the Authentik username).")
 
     def ensure_project(self, repo, rec, topic):
         """Find or create the project; follow a GitHub rename or a topic change."""
@@ -471,6 +496,7 @@ class Mirror:
             if full and not self.stats["failed"] and not self.dry_run:
                 self.state["last_full_sync"] = now
         self.stats["lfs"] = sum(1 for rid, r in self.state["repos"].items() if r.get("lfs") and rid in tagged)
+        self.ensure_group_owners()
         if not self.dry_run:
             self.save_state()
         return self.stats
@@ -483,7 +509,8 @@ class Mirror:
 
 
 # ── metrics ──────────────────────────────────────────────────────────────────
-def write_metrics(directory, status, stats=None, started=None, gh=None, gitlab_expiry=None, last_success=None):
+def write_metrics(directory, status, stats=None, started=None, gh=None, gitlab_expiry=None, last_success=None,
+                  owners_missing=None):
     """status: 0 ok, 1 repositories failed, 2 not configured, 3 API unreachable."""
     d = Path(directory)
     if not d.is_dir():
@@ -521,6 +548,10 @@ def write_metrics(directory, status, stats=None, started=None, gh=None, gitlab_e
         lines += ["# HELP github_mirror_token_expiry_timestamp_seconds Unix time at which a mirror token expires.",
                   "# TYPE github_mirror_token_expiry_timestamp_seconds gauge"]
         lines += [f'github_mirror_token_expiry_timestamp_seconds{{token="{k}"}} {v}' for k, v in expiries.items() if v]
+    if owners_missing is not None:
+        lines += ["# HELP github_mirror_group_owners_missing Accounts named in MIRROR_GROUP_OWNERS that GitLab does not know.",
+                  "# TYPE github_mirror_group_owners_missing gauge",
+                  f"github_mirror_group_owners_missing {len(owners_missing)}"]
     tmp = d / ".github_mirror.prom.tmp"
     tmp.write_text("\n".join(lines) + "\n")
     os.chmod(tmp, 0o644)
@@ -565,7 +596,7 @@ def main(argv=None):
         last_success = int(time.time())
         success_file.write_text(str(last_success))
     if not args.dry_run:
-        write_metrics(textfile, status, stats, started, gh, expiry, last_success)
+        write_metrics(textfile, status, stats, started, gh, expiry, last_success, mirror.owners_missing)
     log("done: " + ", ".join(f"{k}={v}" for k, v in stats.items() if v))
     return status
 

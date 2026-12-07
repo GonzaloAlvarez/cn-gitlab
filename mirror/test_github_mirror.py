@@ -246,16 +246,29 @@ class MirrorTest(unittest.TestCase):
 
     def test_group_owner_is_added_once_the_user_exists(self):
         repo, _ = self.add_repo("cn-home", ["dev-cloudnet"])
+        self.add_repo("amun-docker", ["dev-amun"])
         self.gl.users.clear()                       # the operator has not signed in yet
-        self.run_mirror(group_owners=["gonzalo"])
+        m = self.mirror(group_owners=["gonzalo"])
+        m.run()
         self.assertEqual([c for c in self.gl.calls if c[0] == "add_owner"], [])
+        self.assertEqual(m.owners_missing, ["gonzalo"])   # reported once, not once per group
         self.gl.users.add("gonzalo")
-        self.touch(repo)
-        self.run_mirror(group_owners=["gonzalo"])
-        self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 1)
+        # No repository changed: the owner is still added, to every group.
+        m = self.mirror(group_owners=["gonzalo"])
+        stats = m.run()
+        self.assertEqual(stats["synced"], 0)
+        self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 2)
+        self.assertEqual(m.owners_missing, [])
         self.touch(repo)
         self.run_mirror(group_owners=["gonzalo"])   # recorded: not asked again
-        self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 1)
+        self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 2)
+
+    def test_changed_group_owner_reaches_existing_groups(self):
+        self.add_repo("cn-home", ["dev-cloudnet"])
+        self.run_mirror(group_owners=["gonzalo"])
+        self.gl.users.add("akadmin")
+        self.run_mirror(group_owners=["akadmin"])   # the configured name was wrong and is corrected
+        self.assertEqual([c[2] for c in self.gl.calls if c[0] == "add_owner"], ["gonzalo", "akadmin"])
 
     def test_second_run_without_changes_does_nothing(self):
         self.add_repo("cn-home", ["dev-cloudnet"])
