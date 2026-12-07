@@ -1,0 +1,13 @@
+# secrets and rendered/runtime state — never committed
+.env
+tokens.env
+certs/
+data/
+textfile/
+promtail/promtail.yml
+runner/config.toml
+runner/.runner_system_id
+.render-hashes
+*.bak
+.DS_Store
+__pycache__/

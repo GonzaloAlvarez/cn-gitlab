@@ -1,0 +1,41 @@
+# cn-gitlab tailnet-proxy — static routes inside the ts-gitlab netns. No
+# template: every address is a pin from docker-compose.yml. The provider does
+# not watch; after a change run
+#   docker compose up -d --force-recreate --no-deps tailnet-proxy
+http:
+  routers:
+    # traefik-lab forwards gitlab/registry/pages.lab.gn.al here with the Host
+    # header intact; GitLab's bundled nginx picks the site by Host.
+    gitlab:
+      rule: "PathPrefix(`/`)"
+      entryPoints: [web]
+      service: gitlab
+    # The VPS Prometheus federates from GitLab's bundled Prometheus. Only
+    # /federate is exposed; everything else on :9090 answers 404.
+    federate:
+      rule: "Path(`/federate`)"
+      entryPoints: [metrics]
+      service: prometheus
+  services:
+    gitlab:
+      loadBalancer:
+        servers:
+          - url: "http://172.30.10.20:80"
+    prometheus:
+      loadBalancer:
+        servers:
+          - url: "http://172.30.10.20:9090"
+
+tcp:
+  routers:
+    # ssh://git@gitlab.lab.gn.al:2222 from the tailnet: traefik-lab's `gitssh`
+    # entrypoint forwards to this port.
+    ssh:
+      rule: "HostSNI(`*`)"
+      entryPoints: [ssh]
+      service: gitlab-ssh
+  services:
+    gitlab-ssh:
+      loadBalancer:
+        servers:
+          - address: "172.30.10.20:22"

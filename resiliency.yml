@@ -1,0 +1,22 @@
+# amun-docker resiliency manifest — installs a docker-compose@cn-gitlab boot
+# unit + an /etc/cron.d reconcile job and the stack's own cron jobs (run as
+# root). See amun-docker README.
+#   * after cn-vulcan: the host edge (traefik-lan) comes up first. Ordering
+#     only; the runner and the mirror retry until GitLab answers.
+#   * No nfs_mount: nothing here uses the NAS. /srv/ci is a local LVM volume,
+#     gated by the stack's mount-precheck and by ci-docker's bind (see
+#     docker-compose.yml); Docker itself refuses to start without its SSD
+#     volume (cn-vulcan/scripts/host-boot.sh).
+#   * The reconciler recreates containers that are `unhealthy` 5 minutes
+#     after start. gitlab's healthcheck is tuned so that never applies to it
+#     (docker-compose.yml); do not shorten it.
+boot:
+  enabled: true
+  after: [cn-vulcan]
+reconcile:
+  enabled: true
+  schedule: "*/5 * * * *"
+cron:
+  - { name: backup,       schedule: "0 2 * * *",  script: scripts/backup.sh }
+  - { name: update-check, schedule: "30 6 * * *", script: scripts/update-check.sh }
+  - { name: ci-prune,     schedule: "0 5 * * 0",  script: scripts/ci-prune.sh }

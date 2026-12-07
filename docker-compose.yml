@@ -1,0 +1,492 @@
+# cn-gitlab — GitLab CE (web, git SSH, container registry, Pages), CI runners
+# and the GitHub mirror, on vulcan.lan.
+#
+# Shape: a sidecar stack with one deliberate difference from cn-nvr/cn-fitness.
+#   * gitlab itself is NOT in the Tailscale netns. It sits on the project
+#     bridge at 172.30.10.20 and publishes loopback ports for cn-vulcan's
+#     host-network traefik-lan (LAN side, step-ca). Members of a sidecar's
+#     netns are recreated whenever the sidecar is (image update, restart,
+#     watchdog, reconciler); for GitLab that would mean minutes of downtime
+#     and a kill in the middle of a migration. The cn-ha-sidecar pattern is
+#     used instead: ts-gitlab's netns holds only a small Traefik
+#     (`tailnet-proxy`) that forwards to gitlab over the bridge.
+#   * One canonical origin, https://gitlab.lab.gn.al, on both sides (split
+#     horizon). TLS ends at the two Traefiks; GitLab's bundled nginx serves
+#     plain HTTP on :80 for gitlab/registry/pages and routes by Host.
+#   * Git over SSH is ssh://git@gitlab.lab.gn.al:2222 on both sides: LAN via
+#     traefik-lan's TCP entrypoint, tailnet via traefik-lab's TCP entrypoint ->
+#     tailnet-proxy :2222.
+#   * CI runs in its own Docker daemon (`ci-docker`, storage on the SSD volume
+#     /srv/ci). Job containers and image builds live there, so they share a
+#     warm image cache and cannot see or stop this host's own containers.
+#   * github-mirror keeps every GitHub repo carrying a dev-* topic in sync.
+# Pinned addresses (dynamic allocation is confined to .128/25):
+#   .10 ts-gitlab   .20 gitlab   .30 gitlab-runner   .31 ci-docker
+services:
+  # ── /srv/ci gate (readable failure at boot). The hard gate is the bind in
+  # ci-docker (create_host_path: false) plus the immutable empty mountpoint
+  # from cn-vulcan/scripts/host-boot.sh, which also hold when the reconciler
+  # starts services with --no-deps.
+  mount-precheck:
+    image: alpine:3.24
+    volumes:
+      - /srv/ci:/srv-check:ro
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        kb=$$(df -Pk /srv-check | awk 'NR==2{print $$2}')
+        [ "$$kb" -gt 50000000 ] || { echo "FAIL: /srv/ci is $$kb KiB - that is the root filesystem, not the ssd/ci volume"; exit 1; }
+        [ -d /srv-check/docker ] || { echo "FAIL: /srv/ci/docker missing - run cn-vulcan/scripts/host-boot.sh --apply"; exit 1; }
+        echo "/srv/ci OK: $$(df -Ph /srv-check | awk 'NR==2{print $$4}') free"
+    restart: "no"
+
+  # ── GitLab ──
+  # PINNED, deliberately NOT tracked by Watchtower: GitLab migrates its schema
+  # on boot, runs background migrations afterwards and has required upgrade
+  # stops. Upgrade with scripts/upgrade.sh (README "Upgrading").
+  # UNPIN condition: none — this stays an explicit tag by design.
+  gitlab:
+    image: gitlab/gitlab-ce:19.6.2-ce.0
+    shm_size: 256m
+    # The init script traps SIGTERM and runs `gitlab-ctl stop`; Docker's
+    # default 10 s would SIGKILL Postgres and Gitaly.
+    stop_grace_period: 75s
+    environment:
+      # Configuration is the tracked file omnibus/gitlab.rb (a directory
+      # mount, so a git pull is visible), which reads the values below.
+      - GITLAB_OMNIBUS_CONFIG=from_file('/omnibus/gitlab.rb')
+      # Without this the image tails every log file to stdout; promtail
+      # reads a chosen set of files instead.
+      - GITLAB_SKIP_TAIL_LOGS=true
+      - GITLAB_HOST=${GITLAB_HOST}
+      - REGISTRY_HOST=${REGISTRY_HOST}
+      - PAGES_HOST=${PAGES_HOST}
+      - INFRA_VPS_TAILNET_IP=${INFRA_VPS_TAILNET_IP}
+      - TIMEZONE=${TIMEZONE}
+      - GITLAB_ROOT_PASSWORD=${GITLAB_ROOT_PASSWORD}
+      - OIDC_ISSUER=${OIDC_ISSUER}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USERNAME=${SMTP_USERNAME}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - SMTP_FROM=${SMTP_FROM}
+    volumes:
+      - ./data/config:/etc/gitlab
+      - ./data/logs:/var/log/gitlab
+      - ./data/data:/var/opt/gitlab
+      - ./omnibus:/omnibus:ro
+      # GitLab adds everything in trusted-certs to its CA store at reconfigure:
+      # the step-ca root, for the Authentik issuer's LAN copy (neptune).
+      - ./certs/root_ca.crt:/etc/gitlab/trusted-certs/cn-pki-root.crt:ro
+    networks:
+      default:
+        ipv4_address: 172.30.10.20
+    # Explicit resolvers: immune to the boot-time empty-resolver snapshot
+    # (homelab CLAUDE.md gotcha 13) and able to resolve .lan.
+    dns:
+      - 10.0.0.250
+      - 10.0.0.1
+    extra_hosts:
+      # The canonical issuer, reached on its LAN copy (neptune's traefik-lan,
+      # step-ca leaf) — pinned so a login does not depend on DNS.
+      - "auth.lab.gn.al:${AUTHENTIK_LAN_IP:-10.1.1.92}"
+    ports:
+      # Loopback only: cn-vulcan's traefik-lan (host network) is the LAN door.
+      - "127.0.0.1:18080:80"     # bundled nginx: gitlab + registry + pages, by Host
+      - "127.0.0.1:12222:22"     # git over SSH -> traefik-lan TCP entrypoint :2222
+    # Replaces the image's healthcheck (5 failures and no start period). The
+    # amun-docker reconciler force-recreates any container that is `unhealthy`
+    # 5 minutes after it started, which would kill GitLab in the middle of a
+    # slow boot, an upgrade's migrations or a restore. With these values the
+    # container reports `starting` for 30 minutes and then needs 4 hours of
+    # consecutive failures to turn `unhealthy`. Outages are alerted from the
+    # probes (GitLabDown), not repaired by a blind recreate.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 10 -o /dev/null http://127.0.0.1/-/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 240
+      start_period: 30m
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped
+
+  # ── Tailscale sidecar: owns the netns of the tailnet-facing helpers only ──
+  ts-gitlab:
+    image: tailscale/tailscale:latest
+    hostname: ts-gitlab
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      - ts_state:/var/lib/tailscale
+      - ./certs/root_ca.crt:/staging-certs/root_ca.crt:ro
+      - /lib/modules:/lib/modules:ro
+    environment:
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_AUTHKEY=${GITLAB_AUTHKEY}
+      - TS_HOSTNAME=gitlab
+      - TS_ACCEPT_DNS=true
+      - TS_AUTH_ONCE=true
+      - TS_USERSPACE=false
+      - TS_TAILSCALED_EXTRA_ARGS=--tun=tailscale0
+      - TS_EXTRA_ARGS=--login-server=https://${HEADSCALE_DOMAIN}
+      - SSL_CERT_DIR=/staging-certs
+    networks:
+      default:
+        # Pinned: gitlab.rb trusts this address as a proxy (real client IPs).
+        ipv4_address: 172.30.10.10
+    healthcheck:
+      test: ["CMD-SHELL", "tailscale ip --4 >/dev/null 2>&1"]
+      interval: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── tailnet-proxy: the only application-facing member of the netns.
+  #   :8080  HTTP for gitlab/registry/pages.lab.gn.al (traefik-lab terminates
+  #          the LE wildcard and forwards here; GitLab's nginx routes by Host)
+  #   :2222  TCP passthrough to GitLab's sshd (traefik-lab entrypoint `gitssh`)
+  #   :9090  /federate of GitLab's bundled Prometheus, for the VPS Prometheus
+  # Reachable by tag:infra and the operator only (tailnet ACL).
+  tailnet-proxy:
+    image: traefik:v3.6.9
+    network_mode: "service:ts-gitlab"
+    command:
+      - "--entrypoints.web.address=:8080"
+      # Keep the client address and scheme that traefik-lab forwards.
+      - "--entrypoints.web.forwardedHeaders.trustedIPs=${INFRA_VPS_TAILNET_IP}"
+      # Image layers and large pushes take longer than the 60 s default.
+      - "--entrypoints.web.transport.respondingTimeouts.readTimeout=600s"
+      - "--entrypoints.ssh.address=:2222"
+      - "--entrypoints.metrics.address=:9090"
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"
+      - "--providers.file.watch=false"
+      - "--log.level=INFO"
+    volumes:
+      - ./tailnet-proxy/dynamic.yml:/etc/traefik/dynamic.yml:ro
+    depends_on:
+      ts-gitlab:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Consul self-registration: makes the three names routable via traefik-lab.
+  # All three point at tailnet-proxy :8080. The TCP check tracks the proxy, not
+  # GitLab, on purpose: while GitLab restarts the routes stay registered (a
+  # 502 from the proxy), instead of falling through to traefik-lab's catch-all
+  # route to the cluster ingress. GitLab's own health is the blackbox probe.
+  consul-register:
+    image: curlimages/curl:8.8.0
+    network_mode: "service:ts-gitlab"
+    environment:
+      - CONSUL_ADDR=http://${INFRA_VPS_TAILNET_IP}:8500
+      - TAILNET_HOST=gitlab.${TAILNET_DOMAIN}
+      - GITLAB_HOST=${GITLAB_HOST}
+      - REGISTRY_HOST=${REGISTRY_HOST}
+      - PAGES_HOST=${PAGES_HOST}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        register() {
+          # register NAME PORT RULE
+          NAME=$$1; PORT=$$2; RULE=$$3
+          PAYLOAD=$$(cat <<JSON
+        {
+          "Name": "$$NAME",
+          "ID": "$$NAME-gitlab",
+          "Address": "$$TAILNET_HOST",
+          "Port": $$PORT,
+          "Tags": [
+            "traefik.enable=true",
+            "traefik.http.routers.$$NAME.rule=$$RULE",
+            "traefik.http.routers.$$NAME.entrypoints=websecure",
+            "traefik.http.routers.$$NAME.tls=true",
+            "traefik.http.routers.$$NAME.tls.certresolver=dns"
+          ],
+          "Check": {
+            "TCP": "$$TAILNET_HOST:$$PORT",
+            "Interval": "10s",
+            "DeregisterCriticalServiceAfter": "2m"
+          }
+        }
+        JSON
+          )
+          curl -sf -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
+               -H "Content-Type: application/json" -d "$$PAYLOAD" >/dev/null \
+            && echo "registered $$NAME ($$RULE -> :$$PORT)" \
+            || echo "FAILED to register $$NAME" >&2
+        }
+        while true; do
+          register gitlab          8080 "Host(\`$$GITLAB_HOST\`)"
+          register gitlab-registry 8080 "Host(\`$$REGISTRY_HOST\`)"
+          register gitlab-pages    8080 "Host(\`$$PAGES_HOST\`)"
+          sleep 60
+        done
+    depends_on:
+      ts-gitlab:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── promtail: this stack's logs to VPS Loki (tailnet). Container stdout for
+  # the helpers, and a chosen set of GitLab log files (not the per-request
+  # ones) from ./data/logs.
+  promtail:
+    image: grafana/promtail:3.4.2
+    network_mode: "service:ts-gitlab"
+    command: ["-config.file=/etc/promtail/promtail.yml"]
+    volumes:
+      - ./promtail/promtail.yml:/etc/promtail/promtail.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./data/logs:/var/log/gitlab:ro
+      - promtail_positions:/tmp
+    depends_on:
+      ts-gitlab:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── node-exporter, textfile collector ONLY: exposes ./textfile (mirror,
+  # backup, update and token-expiry metrics written by this stack) to the VPS
+  # Prometheus at gitlab.ts.gn.al:9100. Host metrics are cn-vulcan's job.
+  node-exporter:
+    image: prom/node-exporter:latest
+    network_mode: "service:ts-gitlab"
+    command:
+      - "--web.listen-address=:9100"
+      - "--collector.disable-defaults"
+      - "--collector.textfile"
+      - "--collector.textfile.directory=/textfile"
+    volumes:
+      - ./textfile:/textfile:ro
+    depends_on:
+      ts-gitlab:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── CI Docker daemon. Runner job containers AND image builds run inside it;
+  # its store is the ssd/ci volume, so the image cache survives between jobs.
+  # This is a barrier against accidents (a job cannot `docker rm` the host's
+  # containers), not a security boundary: the daemon is privileged.
+  # PINNED with the runner; bump both from the README "Upgrading" recipe.
+  ci-docker:
+    image: docker:29.10.1-dind
+    hostname: ci-docker
+    privileged: true
+    stop_grace_period: 30s
+    # Leave room for GitLab itself (i7-6700: 8 threads, 62 GB).
+    cpus: 6
+    mem_limit: 36g
+    environment:
+      - DOCKER_TLS_CERTDIR=/certs
+      - DOCKER_TLS_SAN=DNS:ci-docker
+      # The registry's token endpoint is on gitlab.lab.gn.al (step-ca leaf on
+      # the LAN): certs.d only covers the registry host, so add the root to
+      # the daemon's CA search path as well.
+      - SSL_CERT_DIR=/etc/ssl/certs:/etc/step-ca
+    command:
+      # Job containers get the LAN resolvers, so *.lab.gn.al resolves to the
+      # LAN copy on this host instead of the public record (the VPS).
+      - "--dns=10.0.0.250"
+      - "--dns=10.0.0.1"
+      # Nested networks, kept clear of the host's 172.30.x stacks.
+      - "--default-address-pool=base=172.29.0.0/16,size=24"
+    volumes:
+      # Long syntax on purpose: Docker must NOT create the source directory.
+      # If /srv/ci is not mounted the container fails to start instead of
+      # filling the root filesystem.
+      - type: bind
+        source: /srv/ci/docker
+        target: /var/lib/docker
+        bind:
+          create_host_path: false
+      - ci_certs:/certs
+      - ./certs/root_ca.crt:/etc/docker/certs.d/${REGISTRY_HOST}/ca.crt:ro
+      # Runner `volumes` are resolved on THIS daemon's filesystem: this is the
+      # path jobs mount the root CA from.
+      - ./certs/root_ca.crt:/etc/step-ca/root_ca.crt:ro
+    networks:
+      default:
+        ipv4_address: 172.30.10.31
+    dns:
+      - 10.0.0.250
+      - 10.0.0.1
+    extra_hosts:
+      - "${GITLAB_HOST}:${VULCAN_IP}"
+      - "${REGISTRY_HOST}:${VULCAN_IP}"
+      - "${PAGES_HOST}:${VULCAN_IP}"
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    depends_on:
+      mount-precheck:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ── GitLab Runner (Docker executor against ci-docker). Two runners in
+  # runner/config.toml: untagged jobs get no Docker socket; jobs tagged
+  # `docker-build` get the CI daemon's socket. PINNED to GitLab's minor.
+  gitlab-runner:
+    image: gitlab/gitlab-runner:alpine-v19.6.2
+    volumes:
+      - ./runner:/etc/gitlab-runner
+      - ci_certs:/certs:ro
+      - ./certs/root_ca.crt:/etc/step-ca/root_ca.crt:ro
+    networks:
+      default:
+        # Pinned: GitLab's bundled Prometheus scrapes the runner at :9252.
+        ipv4_address: 172.30.10.30
+    dns:
+      - 10.0.0.250
+      - 10.0.0.1
+    extra_hosts:
+      - "${GITLAB_HOST}:${VULCAN_IP}"
+      - "${REGISTRY_HOST}:${VULCAN_IP}"
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    depends_on:
+      ci-docker:
+        condition: service_started
+    restart: unless-stopped
+
+  # ── GitHub -> GitLab mirror. Every MIRROR_INTERVAL seconds: list the owner's
+  # repos with a dev-* topic, create missing groups/projects, fetch what
+  # changed and push it. Talks to GitLab over the bridge (plain HTTP to nginx,
+  # which asserts https to Rails), so it needs no CA and no hairpin.
+  github-mirror:
+    build: ./mirror
+    image: cn-gitlab-mirror:local
+    env_file:
+      # App-minted tokens (mirror-bot PAT), written by scripts/bootstrap.sh and
+      # kept in Kauket as vulcan.cn_gitlab_tokens_env. Absent before bootstrap.
+      - path: tokens.env
+        required: false
+    environment:
+      - GITHUB_OWNER=${GITHUB_OWNER}
+      - GITHUB_TOKEN=${GITHUB_MIRROR_TOKEN}
+      - GITLAB_URL=http://${GITLAB_HOST}
+      - MIRROR_INTERVAL=${MIRROR_INTERVAL:-600}
+      - MIRROR_GROUP_OWNERS=${MIRROR_GROUP_OWNERS:-}
+      - TZ=${TIMEZONE}
+    volumes:
+      - ./mirror:/app:ro
+      - ./data/mirror:/data
+      - ./textfile:/textfile
+    dns:
+      - 10.0.0.250
+      - 10.0.0.1
+    extra_hosts:
+      - "${GITLAB_HOST}:172.30.10.20"
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"   # local build
+    restart: unless-stopped
+
+  # ── offen: weekly off-site archive of GitLab's own backups (the nightly
+  # `gitlab-backup create` tarballs and the config/secrets tarballs written by
+  # scripts/backup.sh) to S3 cloudnet-lab-storage/gitlab/ + raidnas WebDAV
+  # /gitlab/. Registry blobs, CI artifacts and packages are NOT in them.
+  backup:
+    image: offen/docker-volume-backup:v2.43.4
+    environment:
+      - BACKUP_CRON_EXPRESSION=0 4 * * 0
+      - BACKUP_FILENAME=gitlab-%Y-%m-%dT%H-%M-%S.tar.gz
+      - BACKUP_RETENTION_DAYS=56
+      - AWS_S3_BUCKET_NAME=${BACKUP_S3_BUCKET}
+      - AWS_ACCESS_KEY_ID=${BACKUP_AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${BACKUP_AWS_SECRET_ACCESS_KEY}
+      - AWS_S3_REGION=${BACKUP_AWS_REGION}
+      - AWS_S3_PATH=gitlab/
+      - WEBDAV_URL=${BACKUP_WEBDAV_URL}
+      - WEBDAV_PATH=/gitlab/
+      - WEBDAV_USERNAME=${BACKUP_WEBDAV_USER}
+      - WEBDAV_PASSWORD=${BACKUP_WEBDAV_PASSWORD}
+      - NOTIFICATION_URLS=smtp://${SMTP_USERNAME}:${SMTP_PASSWORD}@${SMTP_HOST}:${SMTP_PORT}/?from=${SMTP_FROM}&to=${ALERT_EMAIL}&starttls=yes
+      - NOTIFICATION_LEVEL=info
+      - TZ=${TIMEZONE}
+    volumes:
+      - ./data/data/backups:/backup/gitlab-backups:ro
+      - ./data/config/config_backup:/backup/config-backup:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    dns:
+      - 10.0.0.250
+      - 10.0.0.1
+    restart: unless-stopped
+
+  # ── ts-gitlab watchdog: force-recreate dependents on netns drift (cn-nvr copy).
+  # Only the four small helpers are dependents; gitlab is never touched.
+  ts-gitlab-watchdog:
+    image: docker:cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PWD}:${PWD}
+    working_dir: ${PWD}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until apk add --no-cache docker-cli-compose >/dev/null 2>&1; do echo "[watchdog] waiting for network to install docker-cli-compose"; sleep 5; done
+        DEPS="tailnet-proxy consul-register promtail node-exporter"
+        ACTION_THRESHOLD=3
+        ACTION_COUNT=0
+        echo "[watchdog] ready, polling dependents every 10s ($$DEPS), drift threshold $$ACTION_THRESHOLD polls"
+        while true; do
+          TS_ID=$$(docker inspect cn-gitlab-ts-gitlab-1 --format "{{.Id}}" 2>/dev/null || true)
+          if [ -n "$$TS_ID" ]; then
+            NEED_RECREATE=""
+            NEED_START=""
+            for dep in $$DEPS; do
+              INFO=$$(docker inspect cn-gitlab-$$dep-1 --format "{{.HostConfig.NetworkMode}} {{.State.Status}}" 2>/dev/null || true)
+              [ -n "$$INFO" ] || continue
+              DEP_NM=$$(echo "$$INFO" | awk "{print \$$1}")
+              DEP_STATUS=$$(echo "$$INFO" | awk "{print \$$2}")
+              DEP_TARGET=$${DEP_NM#container:}
+              if [ "$$DEP_TARGET" != "$$TS_ID" ]; then
+                NEED_RECREATE="$$NEED_RECREATE $$dep"
+              elif [ "$$DEP_STATUS" != "running" ]; then
+                NEED_START="$$NEED_START $$dep"
+              fi
+            done
+            if [ -n "$$NEED_RECREATE" ] || [ -n "$$NEED_START" ]; then
+              ACTION_COUNT=$$((ACTION_COUNT + 1))
+              if [ "$$ACTION_COUNT" -ge "$$ACTION_THRESHOLD" ]; then
+                if [ -n "$$NEED_RECREATE" ]; then
+                  echo "[watchdog] persistent drift on:$$NEED_RECREATE -- recreating"
+                  docker compose -p cn-gitlab up -d --force-recreate --no-deps $$NEED_RECREATE \
+                    && echo "[watchdog] recreate OK" || echo "[watchdog] recreate FAILED"
+                fi
+                if [ -n "$$NEED_START" ]; then
+                  echo "[watchdog] persistent stopped on:$$NEED_START -- starting"
+                  docker compose -p cn-gitlab start $$NEED_START \
+                    && echo "[watchdog] start OK" || echo "[watchdog] start FAILED"
+                fi
+                ACTION_COUNT=0
+              else
+                echo "[watchdog] action pending (drift:$$NEED_RECREATE start:$$NEED_START count=$$ACTION_COUNT/$$ACTION_THRESHOLD)"
+              fi
+            else
+              ACTION_COUNT=0
+            fi
+          fi
+          sleep 10
+        done
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      driver: default
+      config:
+        # 172.30.10.0/24 — next in the fleet sequence after cn-opencloud (.9).
+        # ip_range keeps dynamic allocation away from the pins (.10 .20 .30 .31).
+        - subnet: 172.30.10.0/24
+          ip_range: 172.30.10.128/25
+
+volumes:
+  ts_state:
+  ci_certs:
+  promtail_positions:

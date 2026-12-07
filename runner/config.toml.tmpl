@@ -1,0 +1,56 @@
+# cn-gitlab runner configuration — rendered by setup.sh into runner/config.toml
+# (gitignored: it carries the runner tokens). Variables: ${GITLAB_HOST},
+# ${REGISTRY_HOST}, ${PAGES_HOST}, ${VULCAN_IP}, ${RUNNER_TOKEN_DEFAULT},
+# ${RUNNER_TOKEN_BUILD}.
+#
+# Both runners use the Docker executor against the dedicated CI daemon
+# (ci-docker), never the host's Docker. `volumes` paths are resolved on the CI
+# daemon's filesystem, not on this container's or the host's.
+concurrent = 2
+check_interval = 3
+shutdown_timeout = 30
+# Prometheus metrics, scraped by GitLab's bundled Prometheus.
+listen_address = ":9252"
+
+# ── Default runner: untagged jobs, NO Docker socket ─────────────────────────
+[[runners]]
+  name = "vulcan-default"
+  url = "https://${GITLAB_HOST}"
+  token = "${RUNNER_TOKEN_DEFAULT}"
+  # step-ca root: the LAN copy of the canonical name carries a step-ca leaf.
+  # The runner also hands this CA to every job for git and artifact transfers.
+  tls-ca-file = "/etc/step-ca/root_ca.crt"
+  executor = "docker"
+  [runners.docker]
+    host = "tcp://ci-docker:2376"
+    tls_verify = true
+    tls_cert_path = "/certs/client"
+    image = "alpine:3.24"
+    privileged = false
+    pull_policy = ["if-not-present"]
+    # Jobs resolve the canonical names to this host's LAN address (the public
+    # records point at the VPS).
+    extra_hosts = ["${GITLAB_HOST}:${VULCAN_IP}", "${REGISTRY_HOST}:${VULCAN_IP}", "${PAGES_HOST}:${VULCAN_IP}"]
+    # /cache persists between jobs; the root CA is available to job scripts at
+    # /etc/step-ca/root_ca.crt (curl --cacert, update-ca-certificates, ...).
+    volumes = ["/cache", "/etc/step-ca/root_ca.crt:/etc/step-ca/root_ca.crt:ro"]
+
+# ── Build runner: only jobs tagged `docker-build`, WITH the CI daemon's socket
+# so they can `docker build` and `docker push` against a warm image cache. A
+# job here can start any container on the CI daemon; it still cannot reach the
+# host's own containers.
+[[runners]]
+  name = "vulcan-docker-build"
+  url = "https://${GITLAB_HOST}"
+  token = "${RUNNER_TOKEN_BUILD}"
+  tls-ca-file = "/etc/step-ca/root_ca.crt"
+  executor = "docker"
+  [runners.docker]
+    host = "tcp://ci-docker:2376"
+    tls_verify = true
+    tls_cert_path = "/certs/client"
+    image = "docker:29.10.1-cli"
+    privileged = false
+    pull_policy = ["if-not-present"]
+    extra_hosts = ["${GITLAB_HOST}:${VULCAN_IP}", "${REGISTRY_HOST}:${VULCAN_IP}", "${PAGES_HOST}:${VULCAN_IP}"]
+    volumes = ["/cache", "/etc/step-ca/root_ca.crt:/etc/step-ca/root_ca.crt:ro", "/var/run/docker.sock:/var/run/docker.sock"]

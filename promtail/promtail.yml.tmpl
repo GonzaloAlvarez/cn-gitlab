@@ -1,0 +1,73 @@
+# cn-gitlab promtail — ships to VPS Loki over the tailnet. Rendered by
+# setup.sh (${INFRA_VPS_TAILNET_IP}). Labels stack="cn-gitlab", host="gitlab".
+#   * container stdout of this stack (runner, mirror, proxies; GitLab itself
+#     is quiet there because of GITLAB_SKIP_TAIL_LOGS)
+#   * a chosen set of GitLab log files. The per-request logs
+#     (production_json, api_json, workhorse, gitaly, sidekiq) are left out on
+#     purpose: they are large and Loki has no retention limit.
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://${INFRA_VPS_TAILNET_IP}:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: cn-gitlab-docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 15s
+        filters:
+          - name: label
+            values: ["com.docker.compose.project=cn-gitlab"]
+    relabel_configs:
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label: app
+      - source_labels: ["__meta_docker_container_name"]
+        regex: "/(.*)"
+        target_label: container
+      - target_label: stack
+        replacement: cn-gitlab
+      - target_label: host
+        replacement: gitlab
+
+  - job_name: cn-gitlab-files
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: gitlab-rails
+          app: gitlab
+          stack: cn-gitlab
+          host: gitlab
+          __path__: /var/log/gitlab/gitlab-rails/{application_json,exceptions_json,auth_json}.log
+      - targets: [localhost]
+        labels:
+          job: gitlab-nginx-errors
+          app: gitlab
+          stack: cn-gitlab
+          host: gitlab
+          __path__: /var/log/gitlab/nginx/*error.log
+      - targets: [localhost]
+        labels:
+          job: gitlab-shell
+          app: gitlab
+          stack: cn-gitlab
+          host: gitlab
+          __path__: /var/log/gitlab/gitlab-shell/gitlab-shell.log
+      - targets: [localhost]
+        labels:
+          job: gitlab-registry
+          app: gitlab
+          stack: cn-gitlab
+          host: gitlab
+          __path__: /var/log/gitlab/registry/current
+      - targets: [localhost]
+        labels:
+          job: gitlab-pages
+          app: gitlab
+          stack: cn-gitlab
+          host: gitlab
+          __path__: /var/log/gitlab/gitlab-pages/current
