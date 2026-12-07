@@ -7,7 +7,7 @@ GitLab CE on `vulcan.lan`: web, git over SSH, container registry, Pages, CI runn
 | Web | `https://gitlab.lab.gn.al` (canonical, LAN and tailnet). `gitlab.vulcan.lan` redirects to it. |
 | Git over SSH | `ssh://git@gitlab.lab.gn.al:2222/<group>/<project>.git` (LAN and tailnet) |
 | Registry | `registry.lab.gn.al/<group>/<project>` |
-| Pages | `https://pages.lab.gn.al/<group>/<project>` |
+| Pages | `https://pages.lab.gn.al/<project>-<id>` (GitLab's "unique domain" default), or `/<group>/<project>` when that project setting is off |
 | Sign-in | Authentik (groups `development`, `infra-admins`); local `root` is break-glass |
 
 The host edge (Traefik with step-ca, firewall, disks, Cockpit, host monitoring) is [cn-vulcan](../cn-vulcan/). Deploy that first.
@@ -55,7 +55,7 @@ State lives in `./data` on the NVMe home volume: `data/config` (`/etc/gitlab`), 
 
 Prerequisites: [cn-vulcan](../cn-vulcan/) is up (disks, Docker on the SSD, firewall, traefik-lan) and the three names resolve to `10.0.0.231` on the LAN.
 
-1. **Authentik.** On neptune: `cd ~/cn-authentik && git pull && ./setup-gitlab-oidc.sh`. It prints the client id and secret.
+1. **Authentik.** On neptune: `cd ~/cn-authentik && git pull && ./setup-gitlab-oidc.sh` (or from the Mac on the LAN: `./setup-gitlab-oidc.sh --auth-url https://auth.neptune.lan --token <bootstrap token>`). It prints the client id and secret.
 2. **Secrets.** On the Mac, fill a copy of `.env.example` (root password, OIDC pair, SMTP, backup credentials; leave `GITLAB_AUTHKEY` and `GITHUB_MIRROR_TOKEN` empty if you do not have them yet) and store it:
    ```sh
    kauket add vulcan.cn_gitlab_env ./gitlab.env --dest /home/gonzalo/cn-gitlab/.env --mode 0600
@@ -175,7 +175,15 @@ Losing these breaks existing state. They are restored from Kauket on a rebuild a
 | `data/config/ssh_host_*` | The host keys every git client pinned for `gitlab.lab.gn.al:2222` |
 | `GITLAB_ROOT_PASSWORD` (in `.env`) | Break-glass sign-in |
 
-They are readable only by root on vulcan, and only the Mac writes to Kauket. So: run on vulcan `sudo tar -C ~/cn-gitlab/data/config -czf ~/gitlab-retained.tgz gitlab-secrets.json $(cd ~/cn-gitlab/data/config && sudo ls | grep ssh_host_)`, copy the file to the Mac yourself, `kauket add vulcan.cn_gitlab_retained_tgz ./gitlab-retained.tgz --dest /home/gonzalo/cn-gitlab/gitlab-retained.tgz --mode 0600`, and delete both copies. Repeat after a minor or major upgrade: new keys can be added to the secrets file.
+They are readable only by root on vulcan, and only the Mac writes to Kauket. From the Mac:
+
+```sh
+( umask 077; ssh gonzalo@vulcan.lan 'cd ~/cn-gitlab/data/config && sudo tar -cz gitlab-secrets.json $(sudo ls | grep "^ssh_host_")' > gitlab-retained.tgz )
+kauket add vulcan.cn_gitlab_retained_tgz ./gitlab-retained.tgz --dest /home/gonzalo/cn-gitlab/gitlab-retained.tgz --mode 0600   # add --force to replace
+rm gitlab-retained.tgz
+```
+
+Repeat after a minor or major upgrade: new keys can be added to the secrets file. On a rebuild, `kauket get vulcan.cn_gitlab_retained_tgz` puts the archive in `~/cn-gitlab/`; unpack it into `data/config/` (as root) after the first boot of the new instance and before restoring a backup.
 
 ## Upgrading
 
@@ -194,12 +202,15 @@ Unpin conditions: none for `gitlab`, `gitlab-runner` and `ci-docker` (explicit t
 - **VPS plane** (`grafana.lab.gn.al`): federation from GitLab's bundled Prometheus (`gitlab.ts.gn.al:9090/federate`), the textfile metrics (`gitlab.ts.gn.al:9100`), the tailnet probe, logs in VPS Loki (`{stack="cn-gitlab"}`). Alert group `cn-gitlab`: GitLabDown, RunnerOffline, MirrorStale, MirrorFailures, BackupStale, GitLabPatchAvailable, MirrorTokenExpiring.
 - **LAN plane** (`grafana.kaiser.lan`): host metrics and SMART (cn-vulcan), LAN probes of the three names with their step-ca certificates.
 - During an upgrade the probes fail for a few minutes and the LAN probe alert can fire; that is expected.
+- `./scripts/ci-selftest.sh` is the end-to-end check for CI: it runs a plain job, a job with a service container, an image build/push/pull against the registry and a Pages deployment in a throwaway project, then deletes it. Run it after upgrades of GitLab, the runner or the CI daemon.
 
 ## Troubleshooting
 
 - **502 on the names.** GitLab is still starting or restarting: `docker exec cn-gitlab-gitlab-1 gitlab-ctl status`, `docker logs --tail 30 cn-gitlab-gitlab-1`. Component logs are files: `docker exec cn-gitlab-gitlab-1 gitlab-ctl tail <service>`.
 - **Sign-in with Authentik fails.** `data/logs/gitlab-rails/auth_json.log`. Usual causes: the issuer is unreachable from the container (`docker exec cn-gitlab-gitlab-1 curl -sI https://auth.lab.gn.al/application/o/gitlab/.well-known/openid-configuration` must be 200 with no certificate error; the step-ca root comes from `certs/root_ca.crt`), or the redirect URI in Authentik is not exactly `https://gitlab.lab.gn.al/users/auth/openid_connect/callback`.
 - **`docker push` fails after the first layer.** The registry answered with an `http://` upload URL: `REGISTRY_HTTP_RELATIVEURLS` did not apply (reconfigure), or a proxy cut a long upload (the Traefik `readTimeout` on vulcan, in `tailnet-proxy` and on the VPS).
+- **A pipeline fails at once with no jobs.** A configuration error: Build → Pipeline editor shows it, or `GET /projects/:id/ci/lint`. A job named like a CI keyword (`image`, `services`, `variables`, …) is the classic one.
+- **GitLab restart-loops on first boot with `Errno::EROFS … trusted-certs`.** A read-only mount inside `/etc/gitlab/trusted-certs`: reconfigure chmods every file there. The step-ca root is mounted read-write for that reason.
 - **A job cannot clone or pull.** From a job: `getent hosts gitlab.lab.gn.al` must print `10.0.0.231`. If it prints the VPS address, the CI daemon lost its `--dns` flags or `extra_hosts`. A certificate error means the script uses a tool that does not know the step-ca root.
 - **`ci-docker` does not start.** `/srv/ci` is not mounted (`findmnt /srv/ci`). That is the gate working: fix the mount, do not create the directory.
 - **Tailnet side down, LAN fine.** `docker compose -p cn-gitlab ps ts-gitlab tailnet-proxy`; recreate the sidecar (not restart) and let the watchdog bring the helpers back. GitLab itself is unaffected.

@@ -1,6 +1,7 @@
 # secrets and rendered/runtime state — never committed
 .env
 tokens.env
+gitlab-retained.tgz
 certs/
 data/
 textfile/
