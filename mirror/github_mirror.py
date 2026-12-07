@@ -308,12 +308,17 @@ class Mirror:
                 # e.g. a reserved or taken path: fall back to the full topic name
                 group = self.gl.get_group(f"dev-{topic}") or self.gl.create_group(topic, f"dev-{topic}")
             log(f"  created group {group['full_path']}/")
-            for owner in self.group_owners:
-                if not self.gl.add_group_owner(group["id"], owner):
-                    log(f"  note: user {owner} does not exist yet; not added as owner of {group['full_path']}/")
         if group is None:
             raise RuntimeError(f"group for topic {topic} recorded as {known['path']} but missing in GitLab")
-        self.state["groups"][topic] = {"id": group["id"], "path": group["full_path"]}
+        # Owners are added when they exist: the operator's account only appears
+        # after its first sign-in, so this is retried until it has worked once.
+        owners = list((known or {}).get("owners", []))
+        for owner in self.group_owners:
+            if owner not in owners and not self.dry_run:
+                if self.gl.add_group_owner(group["id"], owner):
+                    owners.append(owner)
+                    log(f"  {owner} is now an owner of {group['full_path']}/")
+        self.state["groups"][topic] = {"id": group["id"], "path": group["full_path"], "owners": owners}
         return group
 
     def ensure_project(self, repo, rec, topic):

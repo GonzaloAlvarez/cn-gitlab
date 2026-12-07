@@ -64,6 +64,7 @@ class FakeGitLab:
         self.root = Path(root)
         self.groups, self.projects, self.next_id = {}, {}, 1
         self.reserved = set()
+        self.users = {"gonzalo"}
         self.calls = []
 
     def _id(self):
@@ -99,6 +100,8 @@ class FakeGitLab:
         return g
 
     def add_group_owner(self, group_id, username):
+        if username not in self.users:
+            return False
         self.calls.append(("add_owner", group_id, username))
         return True
 
@@ -240,6 +243,19 @@ class MirrorTest(unittest.TestCase):
         self.assertIn("Mirror of github.com/Owner/cn-home", p["description"])
         self.assertEqual(p["default_branch"], "main")
         self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 2)
+
+    def test_group_owner_is_added_once_the_user_exists(self):
+        repo, _ = self.add_repo("cn-home", ["dev-cloudnet"])
+        self.gl.users.clear()                       # the operator has not signed in yet
+        self.run_mirror(group_owners=["gonzalo"])
+        self.assertEqual([c for c in self.gl.calls if c[0] == "add_owner"], [])
+        self.gl.users.add("gonzalo")
+        self.touch(repo)
+        self.run_mirror(group_owners=["gonzalo"])
+        self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 1)
+        self.touch(repo)
+        self.run_mirror(group_owners=["gonzalo"])   # recorded: not asked again
+        self.assertEqual(len([c for c in self.gl.calls if c[0] == "add_owner"]), 1)
 
     def test_second_run_without_changes_does_nothing(self):
         self.add_repo("cn-home", ["dev-cloudnet"])
