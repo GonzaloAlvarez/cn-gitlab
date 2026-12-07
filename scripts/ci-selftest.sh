@@ -37,19 +37,24 @@ T="$(mktemp -d)"; chmod 0700 "$T"
 printf 'PRIVATE-TOKEN: %s\n' "$TOKEN" > "$T/auth.hdr"
 PID=""
 # GitLab refuses to delete a project that still holds container registry tags
-# (HTTP 400), and the image job pushes one: remove the registry repositories
-# first (asynchronous), then the project, and say so when it did not work.
+# (HTTP 400), and the image job pushes one. Delete the tags one by one first:
+# that is synchronous, while deleting a whole registry repository is queued
+# for a worker that runs every few minutes. Then delete the project, and say
+# so when it did not work.
 delete_project() {  # <project id or url-encoded path>
-  local p="$1" ids id code i
+  local p="$1" ids id tag code="" i
   ids="$(curl -sS -m 20 -H "@$T/auth.hdr" "$G/api/v4/projects/$p/registry/repositories" \
         | python3 -c 'import json,sys; print(" ".join(str(r["id"]) for r in json.load(sys.stdin)))' 2>/dev/null || true)"
   for id in $ids; do
-    curl -sS -m 30 -X DELETE -H "@$T/auth.hdr" -o /dev/null "$G/api/v4/projects/$p/registry/repositories/$id" || true
+    for tag in $(curl -sS -m 20 -H "@$T/auth.hdr" "$G/api/v4/projects/$p/registry/repositories/$id/tags?per_page=100" \
+                 | python3 -c 'import json,sys; print(" ".join(t["name"] for t in json.load(sys.stdin)))' 2>/dev/null || true); do
+      curl -sS -m 30 -X DELETE -H "@$T/auth.hdr" -o /dev/null "$G/api/v4/projects/$p/registry/repositories/$id/tags/$tag" || true
+    done
   done
-  for i in $(seq 1 30); do
+  for i in $(seq 1 12); do
     code="$(curl -sS -m 30 -X DELETE -H "@$T/auth.hdr" -o /dev/null -w '%{http_code}' "$G/api/v4/projects/$p" || true)"
     [[ "$code" =~ ^(202|204|404)$ ]] && { echo "  project deleted"; return 0; }
-    [[ "$code" == 400 && -n "$ids" ]] || break   # 400 = the registry cleanup has not finished yet
+    [[ "$code" == 400 && -n "$ids" ]] || break   # 400 = GitLab still sees registry tags
     sleep 5
   done
   echo "  WARNING: could not delete the self-test project (HTTP $code): remove it in GitLab, or re-run with --sweep" >&2
