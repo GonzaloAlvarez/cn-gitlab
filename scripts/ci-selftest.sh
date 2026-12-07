@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # cn-gitlab/scripts/ci-selftest.sh — end-to-end CI check. Run on vulcan:
-#   ./scripts/ci-selftest.sh [--keep]
+#   ./scripts/ci-selftest.sh [--keep | --sweep]
 #
 # Creates a throwaway private project as mirror-bot, pushes four jobs to it and
 # waits for the pipeline:
@@ -11,12 +11,16 @@
 # Then checks the image in the registry and the Pages URL, and deletes the
 # project (unless --keep). Use it after the first install and after upgrades
 # of GitLab, the runner or the CI daemon.
+#   --sweep   run nothing: delete self-test projects that earlier runs left
+#             behind in mirror-bot's own namespace (--keep, or an interrupted run)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 KEEP=0
+SWEEP=0
 case "${1:-}" in
   "") ;;
   --keep) KEEP=1 ;;
+  --sweep) SWEEP=1 ;;
   -h|--help) sed -n '/^#!/d; /^[^#]/q; s/^# \{0,1\}//p' "$0"; exit 0 ;;
   *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
 esac
@@ -32,13 +36,53 @@ REG="$(env_get REGISTRY_HOST)"
 T="$(mktemp -d)"; chmod 0700 "$T"
 printf 'PRIVATE-TOKEN: %s\n' "$TOKEN" > "$T/auth.hdr"
 PID=""
+# GitLab refuses to delete a project that still holds container registry tags
+# (HTTP 400), and the image job pushes one: remove the registry repositories
+# first (asynchronous), then the project, and say so when it did not work.
+delete_project() {  # <project id or url-encoded path>
+  local p="$1" ids id code i
+  ids="$(curl -sS -m 20 -H "@$T/auth.hdr" "$G/api/v4/projects/$p/registry/repositories" \
+        | python3 -c 'import json,sys; print(" ".join(str(r["id"]) for r in json.load(sys.stdin)))' 2>/dev/null || true)"
+  for id in $ids; do
+    curl -sS -m 30 -X DELETE -H "@$T/auth.hdr" -o /dev/null "$G/api/v4/projects/$p/registry/repositories/$id" || true
+  done
+  for i in $(seq 1 30); do
+    code="$(curl -sS -m 30 -X DELETE -H "@$T/auth.hdr" -o /dev/null -w '%{http_code}' "$G/api/v4/projects/$p" || true)"
+    [[ "$code" =~ ^(202|204|404)$ ]] && { echo "  project deleted"; return 0; }
+    [[ "$code" == 400 && -n "$ids" ]] || break   # 400 = the registry cleanup has not finished yet
+    sleep 5
+  done
+  echo "  WARNING: could not delete the self-test project (HTTP $code): remove it in GitLab, or re-run with --sweep" >&2
+  return 1
+}
 cleanup() {
-  if [[ -n "$PID" ]] && (( ! KEEP )); then
-    curl -sS -m 30 -X DELETE -H "@$T/auth.hdr" -o /dev/null "$G/api/v4/projects/$PID" && echo "  project deleted"
-  fi
+  if [[ -n "$PID" ]] && (( ! KEEP )); then delete_project "$PID" || true; fi
   rm -rf "$T"
 }
 trap cleanup EXIT
+
+if (( SWEEP )); then
+  log "leftover self-test projects"
+  curl -sS -m 30 -H "@$T/auth.hdr" "$G/api/v4/projects?owned=true&search=ci-selftest-&per_page=100" > "$T/left.json"
+  # Only this script's own naming, only in a personal namespace, only if not already scheduled for deletion.
+  left="$(py 'import json,re,sys
+for p in json.load(open(sys.argv[1])):
+    if re.fullmatch(r"ci-selftest-\d{8}-\d{6}", p["path"]) and p["namespace"]["kind"] == "user" and not p.get("marked_for_deletion_on"):
+        print(p["id"], p["path_with_namespace"])' "$T/left.json")"
+  [[ -n "$left" ]] || { echo "  none"; exit 0; }
+  rc=0
+  while read -r id path; do
+    echo "  $path"
+    # The README written by this script is the proof that it is a throwaway.
+    if curl -sS -m 20 -H "@$T/auth.hdr" "$G/api/v4/projects/$id/repository/files/README.md/raw?ref=main" \
+         | grep -q 'CI self-test project created by cn-gitlab/scripts/ci-selftest.sh'; then
+      delete_project "$id" || rc=1
+    else
+      echo "  not a self-test project by its README: left alone"
+    fi
+  done <<<"$left"
+  exit "$rc"
+fi
 api() {  # api METHOD PATH [JSON]
   local method="$1" path="$2" body="${3:-}" code
   local args=(-sS -m 60 -X "$method" -H "@$T/auth.hdr" -o "$T/resp" -w '%{http_code}')
