@@ -132,7 +132,7 @@ py '
 import json, sys
 for j in sorted(json.load(open(sys.argv[1])), key=lambda j: j["id"]):
     r = (j.get("runner") or {}).get("description", "-")
-    print(f"  {j[\"name\"]:13s} {j[\"status\"]:9s} runner={r:20s} {j.get(\"duration\") or 0:.0f}s")
+    print("  %-13s %-9s runner=%-20s %.0fs" % (j["name"], j["status"], r, j.get("duration") or 0))
 ' "$T/jobs.json"
 if [[ "$status" != success ]]; then
   for jid in $(py 'import json,sys; print(" ".join(str(j["id"]) for j in json.load(open(sys.argv[1])) if j["status"]=="failed"))' "$T/jobs.json"); do
