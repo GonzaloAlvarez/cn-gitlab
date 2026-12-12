@@ -7,10 +7,12 @@
 #   ./scripts/project-bootstrap.sh apps/moboutline --variables ./ci-vars.env
 #
 # What it does (idempotent; safe to re-run):
-#   1. creates a one-day admin token for `root` through one rails-runner call on
-#      vulcan (the value is generated here and sent on stdin, never printed),
-#      and revokes it on exit — the bootstrap.sh pattern, because the instance
-#      keeps no long-lived admin token
+#   1. creates a short-lived admin token for `root` through one rails-runner
+#      call on vulcan (the value is generated here and sent on stdin, never
+#      printed) and revokes it on exit — the bootstrap.sh pattern, because the
+#      instance keeps no long-lived admin token. It expires in two days as a
+#      backstop: GitLab expiry is a DATE in the instance's time zone, and a
+#      one-day token minted in the evening is already expired in UTC.
 #   2. group <group> (private), with OWNER as Owner
 #   3. project <group>/<project>: private, topic `gitlab-primary` (so the GitHub
 #      mirror can never adopt it, even if a same-named GitHub repo ever gets a
@@ -78,7 +80,7 @@ if ! "${CURL[@]}" -o /dev/null "$GITLAB_URL/users/sign_in" 2>/dev/null; then
   "${CURL[@]}" -o /dev/null "$GITLAB_URL/users/sign_in" || die "cannot reach $GITLAB_URL (is GitLab up? right network?)"
 fi
 
-# ── 1. one-day admin token, generated here, installed through rails runner
+# ── 1. short-lived admin token, generated here, installed through rails runner
 BOOT="$(openssl rand -hex 24)"
 printf 'PRIVATE-TOKEN: %s\n' "$BOOT" > "$TMP/auth.hdr"
 log "creating a temporary admin token on $VULCAN_SSH (rails runner takes about a minute)"
@@ -89,7 +91,7 @@ ssh -o BatchMode=yes -i "$SSH_KEY" "${SSH_EXTRA[@]}" "$VULCAN_SSH" \
   'docker exec -i cn-gitlab-gitlab-1 gitlab-rails runner -' <<RUBY || die "could not create the temporary token"
 u = User.find_by_username!('root')
 u.personal_access_tokens.where(name: 'cn-gitlab-project-bootstrap').find_each(&:revoke!)
-t = u.personal_access_tokens.create(name: 'cn-gitlab-project-bootstrap', scopes: ['api', 'admin_mode'], expires_at: 1.day.from_now)
+t = u.personal_access_tokens.create(name: 'cn-gitlab-project-bootstrap', scopes: ['api', 'admin_mode'], expires_at: 2.days.from_now)
 t.set_token('${BOOT}')
 t.save!
 puts 'temporary token ready'
