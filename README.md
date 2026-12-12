@@ -114,7 +114,8 @@ pages:
   artifacts: { paths: [public] }
 ```
 
-- The image cache is warm between jobs (`/srv/ci`). `scripts/ci-prune.sh` removes what was unused for a week, every Sunday.
+- The image cache is warm between jobs (`/srv/ci`). Every Sunday `scripts/ci-prune.sh` removes images, build cache and stopped containers that were **created** more than a week ago and are not in use (Docker's `until` filter is by creation time, not last use), so a week-old CI image is pulled again from the registry on the next job.
+- Each job container gets the runner's `/cache` volume: one named volume per runner, project and concurrency slot, kept between jobs and **never pruned**. A build can point its tool caches (`CARGO_HOME`, `GRADLE_USER_HOME`, a target directory) straight at it, which is far faster than `cache:` (with no cache server configured, `cache:` zips the directories into that same volume on every job). Such a job must bound its own growth.
 - Jobs resolve `gitlab`, `registry` and `pages.lab.gn.al` to vulcan's LAN address. Git and artifact transfers trust step-ca automatically. Other tools in a job script must be told: the root is mounted at `/etc/step-ca/root_ca.crt` (`curl --cacert`, or copy it into the image's trust store).
 - The socket is a barrier against accidents, not a security boundary: a `docker-build` job can start any container on the CI daemon. It still cannot reach the host's own containers.
 - `concurrent = 2` and the daemon is capped at 6 CPUs and 36 GB so GitLab keeps room. Change both in `runner/config.toml.tmpl` and `docker-compose.yml`.
@@ -125,7 +126,7 @@ Every 10 minutes `github-mirror` lists the owner's repositories, keeps those wit
 
 - **Layout:** topic `dev-cloudnet` → group `cloudnet/`, `dev-amun` → `amun/`, `dev-core` → `core/`. Projects are private. GitHub topics and description are copied. A repository with two `dev-*` topics goes to the alphabetically first group.
 - **Contract while GitHub is primary:** the GitLab copy is overwritten. Force-pushes propagate; branches and tags that exist only in GitLab are deleted.
-- **Stop mirroring one project** (it became GitLab-primary): add the topic `gitlab-primary` to the GitLab project. From then on the mirror leaves it alone; add a push mirror to GitHub in the project's settings if you want the reverse direction.
+- **Stop mirroring one project** (it became GitLab-primary): add the topic `gitlab-primary` to the GitLab project. From then on the mirror no longer pushes to it or touches its topics and description (it still follows a GitHub rename or topic move of the same repository); add a push mirror to GitHub in the project's settings if you want the reverse direction.
 - **New repository:** give it a `dev-*` topic on GitHub; it appears within one interval. **Renamed:** the project is renamed. **Topic changed:** the project is transferred to the other group (this fails once it holds container images; the mirror then keeps syncing it where it is and logs a warning).
 - **Never deleted:** a repository that loses its topic or disappears from GitHub is only counted (`github_mirror_repos{state="orphaned"}`).
 - LFS objects are not mirrored; repositories using LFS are counted (`state="lfs"`).
@@ -138,6 +139,21 @@ python3 mirror/test_github_mirror.py                                            
 ```
 
 Both tokens expire: the mirror-bot token after 364 days (`scripts/bootstrap.sh --rotate` on the Mac), the GitHub token when you set it to. `github_mirror_token_expiry_timestamp_seconds` feeds the alert.
+
+## GitLab-native projects
+
+A project that lives only here (never on GitHub) and is built by this instance's CI goes in a group the mirror does **not** manage. The mirror only ever touches the groups named after a GitHub `dev-*` topic (`cloudnet/`, `amun/`, `core/`) and never lists other groups, so anything outside them is invisible to it. `apps/` is the first such group (`apps/moboutline`, the Outline Android app).
+
+```sh
+scripts/project-bootstrap.sh apps/moboutline                          # on the operator Mac; idempotent
+scripts/project-bootstrap.sh apps/moboutline --variables ci-vars.env   # also set CI/CD variables
+```
+
+It mints a one-day admin token inside GitLab (the `bootstrap.sh` pattern: generated on the Mac, installed through one rails-runner call, revoked on exit, never printed) and then: creates the private group with `akadmin` as Owner; creates the private project with the topic `gitlab-primary` (a guard: should a same-named GitHub repository ever get a matching `dev-<group>` topic, the mirror adopts but never overwrites it), Auto DevOps off and a 45-minute job timeout; protects the tag pattern `v*`; registers the operator's SSH public key on `akadmin` when it is missing; and with `--variables` stores each `KEY=VALUE` line as a **protected and masked** CI/CD variable. It refuses the mirror's groups.
+
+- **Clone and push:** `ssh://git@gitlab.lab.gn.al:2222/<group>/<project>.git`. The Mac's `~/.ssh/config` has no GitLab entry, so set the key per repository: `git config core.sshCommand "ssh -i ~/.ssh/gonzalo_main_private_key.pem -o IdentitiesOnly=yes"`.
+- **Protected variables** (a signing key, for example) reach only pipelines on protected refs: the default branch, and tags matching `v*`. CI variables and secure files are encrypted with `gitlab-secrets.json` and are in the nightly backup; registry images, job artifacts and packages are not (CI rebuilds them).
+- **These repositories exist only on vulcan.** The nightly `gitlab-backup` (S3 + NAS) is their only other copy.
 
 ## Backups and restore
 
