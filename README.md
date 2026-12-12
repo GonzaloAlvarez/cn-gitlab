@@ -153,6 +153,8 @@ It mints a short-lived admin token inside GitLab (the `bootstrap.sh` pattern: ge
 
 - **Clone and push:** `ssh://git@gitlab.lab.gn.al:2222/<group>/<project>.git`. The Mac's `~/.ssh/config` has no GitLab entry, so set the key per repository: `git config core.sshCommand "ssh -i ~/.ssh/gonzalo_main_private_key.pem -o IdentitiesOnly=yes"`.
 - **Protected variables** (a signing key, for example) reach only pipelines on protected refs: the default branch, and tags matching `v*`. CI variables and secure files are encrypted with `gitlab-secrets.json` and are in the nightly backup; registry images, job artifacts and packages are not (CI rebuilds them).
+- **A project's own registry image works as a job `image:`.** The runner pulls a private image from `registry.lab.gn.al/<group>/<project>/…` with the job's credentials, no extra login. `apps/moboutline` builds its toolchain image in a `docker-build` job (only when the tag is missing from the registry) and runs every other job in it; its tool caches sit on the runner's `/cache` volume rather than in `cache:`.
+- **Publishing from a job:** the job token (`JOB-TOKEN` header) can upload to the project's generic package registry and create a Release. From inside a job, `$CI_API_V4_URL` is the LAN name, whose certificate needs `--cacert /etc/step-ca/root_ca.crt` (the runners mount it).
 - **These repositories exist only on vulcan.** The nightly `gitlab-backup` (S3 + NAS) is their only other copy.
 
 ## Backups and restore
