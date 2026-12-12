@@ -104,6 +104,10 @@ launchctl bootstrap "$DOMAIN" "$PLIST" \
 
 # ── 4. verify
 sleep 3
-"$BIN" verify --config "$CONF_DIR/config.toml" 2>&1 | sed -n 's/.*\(Verifying runner.*\)/  \1/p'
-launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*\(state = .*\)/  agent \1/p'
+if "$BIN" verify --config "$CONF_DIR/config.toml" 2>&1 | grep -q 'is valid'; then
+  echo "  GitLab accepts the runner's token"
+else
+  die "GitLab does not accept the runner's token (was the runner rotated or deleted? see ~/Library/Logs/gitlab-runner.log)"
+fi
+launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*\(state = .*\)/  agent \1/p' | head -n 1
 echo "  log: ~/Library/Logs/gitlab-runner.log"
