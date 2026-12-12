@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- GitLab runner as a LaunchAgent — rendered by runner-mac/setup.sh into
+     ~/Library/LaunchAgents/lab.gn.gitlab-runner.plist. An agent of the login
+     session (Aqua), not a daemon: jobs need the user's keychain and the
+     Simulator, which exist only while the user is logged in at the console.
+     After a reboot the runner is offline until that login. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>lab.gn.gitlab-runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${HOME}/.local/bin/gitlab-runner</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>${HOME}/.gitlab-runner/config.toml</string>
+    <string>--working-directory</string>
+    <string>${HOME}/ci</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>${HOME}/Library/Logs/gitlab-runner.log</string>
+  <key>StandardErrorPath</key>
+  <string>${HOME}/Library/Logs/gitlab-runner.log</string>
+</dict>
+</plist>

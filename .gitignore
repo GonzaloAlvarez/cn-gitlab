@@ -1,6 +1,8 @@
 # secrets and rendered/runtime state — never committed
 .env
 tokens.env
+# a project runner's token on its way to Kauket (scripts/project-bootstrap.sh --runner)
+runner-*.env
 gitlab-retained.tgz
 certs/
 data/

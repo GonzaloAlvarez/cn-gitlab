@@ -5,6 +5,8 @@
 #
 #   ./scripts/project-bootstrap.sh apps/moboutline
 #   ./scripts/project-bootstrap.sh apps/moboutline --variables ./ci-vars.env
+#   ./scripts/project-bootstrap.sh apps/moboutline --variables ./ci-vars.env --environment android-release
+#   ./scripts/project-bootstrap.sh apps/moboutline --runner klaus-ios --runner-tags macos-ios
 #
 # What it does (idempotent; safe to re-run):
 #   1. creates a short-lived admin token for `root` through one rails-runner
@@ -22,7 +24,19 @@
 #   5. registers SSH_PUBKEY on OWNER's account when no key is registered that
 #      matches it, so `git push ssh://git@<host>:2222/<group>/<project>.git` works
 #   6. with --variables FILE: sets every KEY=VALUE line as a protected + masked
-#      CI/CD variable of the project (values never printed)
+#      CI/CD variable of the project (values never printed). With
+#      --environment NAME they are scoped to that environment: only jobs that
+#      declare `environment: NAME` receive them, where an unscoped protected
+#      variable reaches every job on a protected ref, on every runner. A copy
+#      of the same key without a scope is removed, so this also moves one.
+#      --unmasked KEY[,KEY] leaves those keys readable in job logs: for values
+#      that are not secrets (GitLab otherwise prints [MASKED] wherever such a
+#      value occurs, in file names too).
+#   7. with --runner DESCRIPTION --runner-tags a,b: a runner for this project
+#      only, on a host of its own (runner-mac/ for a Mac): tagged jobs only,
+#      protected refs only, locked to the project. Its token is written to
+#      ./runner-DESCRIPTION.env (0600, never printed) for Kauket. An existing
+#      runner of that description is left alone; --rotate-runner replaces it.
 #
 # The group must NOT be one the GitHub mirror manages (a `dev-<name>` topic on
 # GitHub maps to group <name>: cloudnet, amun, core); the script refuses those.
@@ -35,9 +49,19 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 TARGET=""
 VARS_FILE=""
+ENV_SCOPE=""
+UNMASKED=""
+RUNNER=""
+RUNNER_TAGS=""
+ROTATE_RUNNER=0
 while (( $# )); do
   case "$1" in
     --variables) VARS_FILE="${2:?--variables needs a file}"; shift 2 ;;
+    --environment) ENV_SCOPE="${2:?--environment needs a name}"; shift 2 ;;
+    --unmasked) UNMASKED=",${2:?--unmasked needs a list of keys},"; shift 2 ;;
+    --runner) RUNNER="${2:?--runner needs a description}"; shift 2 ;;
+    --runner-tags) RUNNER_TAGS="${2:?--runner-tags needs a list}"; shift 2 ;;
+    --rotate-runner) ROTATE_RUNNER=1; shift ;;
     -h|--help) sed -n '/^#!/d; /^[^#]/q; s/^# \{0,1\}//p' "$0"; exit 0 ;;
     -*) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
     *) TARGET="$1"; shift ;;
@@ -57,13 +81,18 @@ log() { printf '\n\033[1;36m[project]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
 py()  { python3 -c "$@"; }
 
-[[ "$TARGET" =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*$ ]] || die "usage: $0 <group>/<project> [--variables FILE]"
+[[ "$TARGET" =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*$ ]] || die "usage: $0 <group>/<project> [--variables FILE [--environment NAME]] [--runner DESCRIPTION --runner-tags LIST]"
 GROUP="${TARGET%%/*}"
 PROJECT="${TARGET#*/}"
 for g in $MIRROR_GROUPS; do
   [[ "$GROUP" != "$g" ]] || die "group '$GROUP' belongs to the GitHub mirror; pick another group for a GitLab-native project"
 done
 [[ -z "$VARS_FILE" || -r "$VARS_FILE" ]] || die "cannot read $VARS_FILE"
+[[ -z "$ENV_SCOPE" || -n "$VARS_FILE" ]] || die "--environment only applies to --variables"
+[[ -z "$UNMASKED" || -n "$VARS_FILE" ]] || die "--unmasked only applies to --variables"
+[[ -z "$ENV_SCOPE" || "$ENV_SCOPE" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "bad environment name: $ENV_SCOPE"
+[[ -z "$RUNNER" || "$RUNNER" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "bad runner description: $RUNNER"
+[[ -z "$RUNNER" || "$RUNNER_TAGS" =~ ^[a-z0-9][a-z0-9_,-]*$ ]] || die "--runner needs --runner-tags (a job without a matching tag never reaches it)"
 [[ -r "$SSH_PUBKEY" ]] || die "cannot read $SSH_PUBKEY"
 for c in curl python3 ssh openssl; do command -v "$c" >/dev/null || die "$c is required"; done
 
@@ -180,16 +209,20 @@ fi
 
 # ── 6. CI/CD variables (protected + masked; values never printed)
 if [[ -n "$VARS_FILE" ]]; then
-  log "setting CI/CD variables from $VARS_FILE"
+  scope="${ENV_SCOPE:-*}"
+  log "setting CI/CD variables from $VARS_FILE (environment scope: $scope)"
+  # The scope is part of a variable's identity: every request names it.
+  scoped() { printf 'filter%%5Benvironment_scope%%5D=%s' "$(py 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1")"; }
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" || "$line" == \#* ]] && continue
     [[ "$line" == *=* ]] || die "not KEY=VALUE: ${line%%[= ]*}…"
     key="${line%%=*}"; value="${line#*=}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "bad variable name: $key"
-    py 'import json,sys; print(json.dumps({"key": sys.argv[1], "value": sys.argv[2], "protected": True, "masked": True, "variable_type": "env_var"}))' \
-      "$key" "$value" > "$TMP/var.json"
+    masked=true; [[ "$UNMASKED" == *",$key,"* ]] && masked=false
+    py 'import json,sys; print(json.dumps({"key": sys.argv[1], "value": sys.argv[2], "protected": True, "masked": sys.argv[4] == "true", "variable_type": "env_var", "environment_scope": sys.argv[3]}))' \
+      "$key" "$value" "$scope" "$masked" > "$TMP/var.json"
     code="$("${CURL[@]}" -X PUT -H "@$TMP/auth.hdr" -H 'Content-Type: application/json' -d "@$TMP/var.json" \
-      -o "$TMP/resp" -w '%{http_code}' "$GITLAB_URL/api/v4/projects/$project_id/variables/$key")"
+      -o "$TMP/resp" -w '%{http_code}' "$GITLAB_URL/api/v4/projects/$project_id/variables/$key?$(scoped "$scope")")"
     if [[ "$code" == 404 ]]; then
       code="$("${CURL[@]}" -X POST -H "@$TMP/auth.hdr" -H 'Content-Type: application/json' -d "@$TMP/var.json" \
         -o "$TMP/resp" -w '%{http_code}' "$GITLAB_URL/api/v4/projects/$project_id/variables")"
@@ -198,8 +231,43 @@ if [[ -n "$VARS_FILE" ]]; then
       verb="✓"
     fi
     [[ "$code" =~ ^2 ]] || die "variable $key -> HTTP $code: $(py 'import json,sys; print(json.load(open(sys.argv[1])).get("message",""))' "$TMP/resp" 2>/dev/null | head -c 200)"
-    echo "  $verb $key (protected, masked)"
+    moved=""
+    if [[ -n "$ENV_SCOPE" ]]; then
+      # Only now that the scoped copy exists: drop the one every job could see.
+      code="$("${CURL[@]}" -X DELETE -H "@$TMP/auth.hdr" -o "$TMP/resp" -w '%{http_code}' \
+        "$GITLAB_URL/api/v4/projects/$project_id/variables/$key?$(scoped '*')")"
+      case "$code" in
+        2*)  moved="; the unscoped copy was removed" ;;
+        404) ;;
+        *)   die "removing the unscoped copy of $key -> HTTP $code" ;;
+      esac
+    fi
+    echo "  $verb $key (protected, $([[ $masked == true ]] && echo masked || echo 'not masked'), scope $scope$moved)"
   done < "$VARS_FILE"
+fi
+
+# ── 7. a runner of this project's own
+RUNNER_FILE=""
+if [[ -n "$RUNNER" ]]; then
+  existing="$(api GET "/projects/$project_id/runners?type=project_type&per_page=100" \
+    | py 'import json,sys; print(" ".join(str(r["id"]) for r in json.load(sys.stdin) if r.get("description") == sys.argv[1]))' "$RUNNER")"
+  if [[ -n "$existing" ]] && (( ! ROTATE_RUNNER )); then
+    echo "  ✓ runner $RUNNER exists (id $existing); its token is unchanged (--rotate-runner replaces it)"
+  else
+    for id in $existing; do api DELETE "/runners/$id" >/dev/null; echo "  - deleted runner $id"; done
+    log "creating project runner $RUNNER (tags: $RUNNER_TAGS; tagged jobs on protected refs only)"
+    py 'import json,sys; print(json.dumps({"runner_type": "project_type", "project_id": int(sys.argv[1]), "description": sys.argv[2],
+      "tag_list": sys.argv[3].split(","), "run_untagged": False, "locked": True, "access_level": "ref_protected", "maximum_timeout": 3600}))' \
+      "$project_id" "$RUNNER" "$RUNNER_TAGS" > "$TMP/runner.json"
+    code="$("${CURL[@]}" -X POST -H "@$TMP/auth.hdr" -H 'Content-Type: application/json' -d "@$TMP/runner.json" \
+      -o "$TMP/resp" -w '%{http_code}' "$GITLAB_URL/api/v4/user/runners")"
+    [[ "$code" =~ ^2 ]] || die "creating runner $RUNNER -> HTTP $code: $(py 'import json,sys; print(json.load(open(sys.argv[1])).get("message",""))' "$TMP/resp" 2>/dev/null | head -c 200)"
+    RUNNER_FILE="./runner-$RUNNER.env"
+    ( umask 077
+      py 'import json,sys; d=json.load(open(sys.argv[1])); print("RUNNER_NAME=%s\nGITLAB_URL=%s\nRUNNER_TOKEN=%s" % (sys.argv[2], sys.argv[3], d["token"]))' \
+        "$TMP/resp" "$RUNNER" "$GITLAB_URL" > "$RUNNER_FILE" )
+    echo "  + runner $RUNNER (id $(field id)); token written to $RUNNER_FILE"
+  fi
 fi
 
 revoke_boot
@@ -212,3 +280,13 @@ cat <<NEXT
   clone   : ${ssh_url:-ssh://git@${GITLAB_URL#https://}:2222/$GROUP/$PROJECT.git}
   check   : ssh -T -p 2222 -i ${SSH_PUBKEY%.pub} git@${GITLAB_URL#https://}
 NEXT
+
+if [[ -n "$RUNNER_FILE" ]]; then
+  cat <<NEXT
+
+  The runner's token is in $RUNNER_FILE. Put it in Kauket for the host that
+  will run it and delete the file (HOST is that host's Kauket namespace):
+    kauket add HOST.gitlab_runner_env $RUNNER_FILE --dest '~/.gitlab-runner/runner.env' --mode 0600 && rm $RUNNER_FILE
+  then on that host:  kauket get HOST.gitlab_runner_env && runner-mac/setup.sh
+NEXT
+fi

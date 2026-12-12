@@ -1,0 +1,28 @@
+# GitLab runner on a Mac — rendered by runner-mac/setup.sh into
+# ~/.gitlab-runner/config.toml (0600: it carries the runner token).
+# Variables: ${RUNNER_NAME}, ${GITLAB_URL}, ${RUNNER_TOKEN}, ${HOME}.
+#
+# Shell executor: jobs run as the logged-in user, straight on the host (Xcode
+# and the iOS Simulator cannot run in a container). Whatever a job's script
+# does, it does as that user; the runner is therefore created for one project,
+# tagged jobs and protected refs only (scripts/project-bootstrap.sh --runner).
+#
+# No tls-ca-file: a laptop reaches the canonical name sometimes over the
+# tailnet (Let's Encrypt) and sometimes on the LAN (step-ca), and a CA file
+# would replace the system roots. The step-ca root must be trusted in the
+# System keychain instead (amun installs it); setup.sh checks.
+concurrent = 1
+check_interval = 10
+shutdown_timeout = 30
+
+[[runners]]
+  name = "${RUNNER_NAME}"
+  url = "${GITLAB_URL}"
+  token = "${RUNNER_TOKEN}"
+  executor = "shell"
+  shell = "bash"
+  builds_dir = "${HOME}/ci/builds"
+  cache_dir = "${HOME}/ci/cache"
+  # One checkout per project, reused between jobs (concurrent = 1).
+  [runners.custom_build_dir]
+    enabled = false

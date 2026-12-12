@@ -100,6 +100,8 @@ Both runners run jobs in the dedicated CI Docker daemon, never on the host's Doc
 | `vulcan-default` | jobs without tags | no |
 | `vulcan-docker-build` | jobs tagged `docker-build` | yes, the CI daemon's |
 
+Projects can also have a runner of their own on another host, for what Linux containers cannot build; see [A runner on a Mac](#a-runner-on-a-mac). Those are not instance runners and never pick up other projects' jobs.
+
 ```yaml
 build-image:
   tags: [docker-build]
@@ -147,15 +149,38 @@ A project that lives only here (never on GitHub) and is built by this instance's
 ```sh
 scripts/project-bootstrap.sh apps/moboutline                          # on the operator Mac; idempotent
 scripts/project-bootstrap.sh apps/moboutline --variables ci-vars.env   # also set CI/CD variables
+scripts/project-bootstrap.sh apps/moboutline --variables ci-vars.env --environment android-release --unmasked ANDROID_KEY_ALIAS
+scripts/project-bootstrap.sh apps/moboutline --runner klaus-ios --runner-tags macos-ios   # a runner of the project's own
 ```
 
 It mints a short-lived admin token inside GitLab (the `bootstrap.sh` pattern: generated on the Mac, installed through one rails-runner call, revoked on exit, never printed; two days is the backstop expiry, because a one-day token minted in the evening is already expired by GitLab's date arithmetic) and then: creates the private group with `akadmin` as Owner; creates the private project with the topic `gitlab-primary` (a guard: should a same-named GitHub repository ever get a matching `dev-<group>` topic, the mirror adopts but never overwrites it), Auto DevOps off and a 45-minute job timeout; protects the tag pattern `v*`; registers the operator's SSH public key on `akadmin` when it is missing; and with `--variables` stores each `KEY=VALUE` line as a **protected and masked** CI/CD variable. It refuses the mirror's groups.
 
 - **Clone and push:** `ssh://git@gitlab.lab.gn.al:2222/<group>/<project>.git`. The Mac's `~/.ssh/config` has no GitLab entry, so set the key per repository: `git config core.sshCommand "ssh -i ~/.ssh/gonzalo_main_private_key.pem -o IdentitiesOnly=yes"`.
 - **Protected variables** (a signing key, for example) reach only pipelines on protected refs: the default branch, and tags matching `v*`. CI variables and secure files are encrypted with `gitlab-secrets.json` and are in the nightly backup; registry images, job artifacts and packages are not (CI rebuilds them).
+- **Scope a secret to the one job that needs it.** A protected variable without an environment scope is handed to every job on a protected ref, on every runner that can take the job, including a shell runner on somebody's laptop. `--environment NAME` scopes the variables of that run (and removes an unscoped copy of the same key); the job then declares `environment: { name: NAME, action: prepare }`, which records no deployment. `apps/moboutline` keeps its Android signing key this way and makes every other job fail if the key shows up (`ci/no-release-key.sh`). `--unmasked KEY` is for values that are not secrets: GitLab prints `[MASKED]` wherever a masked value occurs in a log, file names included.
 - **A project's own registry image works as a job `image:`.** The runner pulls a private image from `registry.lab.gn.al/<group>/<project>/…` with the job's credentials, no extra login. `apps/moboutline` builds its toolchain image in a `docker-build` job (only when the tag is missing from the registry) and runs every other job in it; its tool caches sit on the runner's `/cache` volume rather than in `cache:`.
 - **Publishing from a job:** the job token (`JOB-TOKEN` header) can upload to the project's generic package registry and create a Release. From inside a job, `$CI_API_V4_URL` is the LAN name, whose certificate needs `--cacert /etc/step-ca/root_ca.crt` (the runners mount it).
 - **These repositories exist only on vulcan.** The nightly `gitlab-backup` (S3 + NAS) is their only other copy.
+
+### A runner on a Mac
+
+Xcode and the iOS Simulator do not run in a container, so a project that needs them gets a runner on one of the operator's Macs: `runner-mac/` (pinned `gitlab-runner` binary in `~/.local/bin`, shell executor, one job at a time, builds under `~/ci`, a LaunchAgent in the login session). The first is `klaus-ios` on klaus for `apps/moboutline`.
+
+```sh
+# operator Mac: create the runner; its token lands in ./runner-<name>.env (0600, git-ignored, never printed)
+scripts/project-bootstrap.sh apps/moboutline --runner klaus-ios --runner-tags macos-ios
+# put the token in the Kauket store that serves that Mac, then delete the file. klaus is the admin of its own
+# store, so there the file is copied over and added on klaus itself:
+kauket add klaus.gitlab_runner_env <file> --dest /Users/gonzalo/.gitlab-runner/runner.env --mode 0600
+# on that Mac, as the user logged in at its screen:
+kauket get klaus.gitlab_runner_env && ~/dev/cloudnet/cn-gitlab/runner-mac/setup.sh
+```
+
+- **What it may run.** The runner is created for one project, locked to it, takes only jobs that carry its tag, and only on protected refs. A shell executor runs a job's script as the logged-in user, straight on that Mac: do not widen any of the three.
+- **It is allowed to be away.** A laptop sleeps and travels. Jobs for it should be `allow_failure: true` with `needs: []`, so a pipeline never waits for it to publish and ends "passed with warnings" when the Mac does not answer (GitLab drops a pending job that no online runner can take after about an hour). It is deliberately not covered by the `GitLabRunnerOffline` alert.
+- **It needs the login session.** The agent is limited to the Aqua session (keychain, Simulator). After a reboot the runner is offline until the user logs in at the screen.
+- **Trust.** No `tls-ca-file`: a laptop sees the canonical name over the tailnet (Let's Encrypt) or on the LAN (step-ca), and the step-ca root is trusted through the System keychain.
+- **Check:** `~/.local/bin/gitlab-runner verify --config ~/.gitlab-runner/config.toml`; log in `~/Library/Logs/gitlab-runner.log`. `--rotate-runner` on the bootstrap replaces the token; `runner-mac/setup.sh --remove` uninstalls.
 
 ## Backups and restore
 
@@ -210,7 +235,7 @@ GitLab migrates its schema on boot, runs background migrations afterwards and ha
 1. Read the release notes; for anything but a patch, check the path at <https://gitlab-com.gitlab.io/support/toolbox/upgrade-path/>.
 2. Change the `gitlab/gitlab-ce` tag in `docker-compose.yml`, commit, push.
 3. On vulcan: `cd ~/cn-gitlab && git pull && ./scripts/upgrade.sh` (add `--yes` for a minor or major, one run per required stop). It refuses while background migrations are pending, takes a backup, recreates only `gitlab` and waits for it.
-4. Set `gitlab/gitlab-runner` to the same minor and `docker compose -p cn-gitlab up -d --no-deps gitlab-runner`. Bump `docker:<version>-dind` together with the `docker:<version>-cli` image in `runner/config.toml.tmpl` when you want a newer engine for CI.
+4. Set `gitlab/gitlab-runner` to the same minor and `docker compose -p cn-gitlab up -d --no-deps gitlab-runner`. Mac runners: set `VERSION` and `SHA256` in `runner-mac/setup.sh` (the checksum is in `release.sha256` next to the binaries) and re-run it on each Mac. Bump `docker:<version>-dind` together with the `docker:<version>-cli` image in `runner/config.toml.tmpl` when you want a newer engine for CI.
 5. After a minor or major: refresh the retained keys in Kauket and run the restore drill.
 
 Unpin conditions: none for `gitlab`, `gitlab-runner` and `ci-docker` (explicit tags by design); `traefik:v3.6.9` moves with the fleet; `offen/docker-volume-backup:v2.43.4` moves with the other stacks.
