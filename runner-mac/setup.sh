@@ -41,7 +41,17 @@ die() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
 [ "$(uname -s)" = Darwin ] || die "this is for macOS"
 [ "$(uname -m)" = arm64 ] || die "the pinned binary is for Apple silicon"
 
-stop_agent() { launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true; }
+loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+# `bootout` returns before the runner has ended (it first finishes or gives up
+# its job), and launchd refuses to load the agent again until it has
+# ("Bootstrap failed: 5: Input/output error"): wait for it to be gone.
+stop_agent() {
+  loaded || return 0
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  local i=0
+  while loaded && [ "$i" -lt 90 ]; do sleep 1; i=$((i + 1)); done
+  ! loaded || die "the agent did not stop within 90 s"
+}
 
 if [ "${1:-}" = --remove ]; then
   stop_agent
@@ -65,10 +75,15 @@ done < "$ENV_FILE"
 curl -sS -m 15 -o /dev/null "$GITLAB_URL/users/sign_in" \
   || die "$GITLAB_URL does not verify with this Mac's system trust (is the homelab root in the System keychain?)"
 
+# The agent is restarted only when something it was started from has changed:
+# a restart ends a job that is running.
+RESTART=0
+
 # ── 1. the binary
 have=""
 [ -x "$BIN" ] && have="$(shasum -a 256 "$BIN" | cut -d' ' -f1)"
 if [ "$have" != "$SHA256" ]; then
+  RESTART=1
   log "downloading gitlab-runner $VERSION"
   mkdir -p "$(dirname "$BIN")"
   tmp="$(mktemp)"
@@ -92,15 +107,29 @@ for name in ("RUNNER_NAME", "GITLAB_URL", "RUNNER_TOKEN", "HOME"):
     text = text.replace("${%s}" % name, os.environ[name])
 sys.stdout.write(text)' "$1"
 }
+# The runner re-reads config.toml by itself; the file is replaced only when
+# its content changes.
 ( umask 077; render config.toml.tmpl > "$CONF_DIR/config.toml.new" )
-mv "$CONF_DIR/config.toml.new" "$CONF_DIR/config.toml"
-render gitlab-runner.plist.tmpl > "$PLIST"
+if cmp -s "$CONF_DIR/config.toml.new" "$CONF_DIR/config.toml" 2>/dev/null; then rm -f "$CONF_DIR/config.toml.new"
+else mv "$CONF_DIR/config.toml.new" "$CONF_DIR/config.toml"; echo "  config.toml updated"; fi
+render gitlab-runner.plist.tmpl > "$PLIST.new"
+if cmp -s "$PLIST.new" "$PLIST" 2>/dev/null; then rm -f "$PLIST.new"
+else mv "$PLIST.new" "$PLIST"; RESTART=1; fi
 
 # ── 3. the agent, in the login session
-log "starting $LABEL in $DOMAIN"
-stop_agent
-launchctl bootstrap "$DOMAIN" "$PLIST" \
-  || die "could not start the agent in the login session. Is $(id -un) logged in at this Mac's screen? If so, run in Terminal there:  launchctl bootstrap $DOMAIN $PLIST"
+if loaded && [ "$RESTART" = 0 ]; then
+  echo "  the agent is running and nothing it was started from changed: left alone"
+else
+  log "starting $LABEL in $DOMAIN"
+  stop_agent
+  started=0
+  for attempt in 1 2 3 4 5; do
+    if launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null; then started=1; break; fi
+    sleep 3
+  done
+  [ "$started" = 1 ] \
+    || die "could not start the agent in the login session. Is $(id -un) logged in at this Mac's screen? If so, run in Terminal there:  launchctl bootstrap $DOMAIN $PLIST"
+fi
 
 # ── 4. verify
 sleep 3
