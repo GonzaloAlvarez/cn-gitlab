@@ -48,7 +48,7 @@ services:
   # stops. Upgrade with scripts/upgrade.sh (README "Upgrading").
   # UNPIN condition: none — this stays an explicit tag by design.
   gitlab:
-    image: gitlab/gitlab-ce:19.6.3-ce.0
+    image: gitlab/gitlab-ce:19.6.4-ce.0
     shm_size: 256m
     # The init script traps SIGTERM and runs `gitlab-ctl stop`; Docker's
     # default 10 s would SIGKILL Postgres and Gitaly.
